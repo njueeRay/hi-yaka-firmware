@@ -102,6 +102,7 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+    uint32_t local_playback_id = 0;
 };
 
 struct DebugStatistics {
@@ -151,6 +152,15 @@ public:
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+
+    enum class LocalPlaybackPush { Queued, WouldBlock, Closed };
+    // Local media uses the shared decoder and yields to prompts and dialogue.
+    uint32_t OpenLocalPlayback();
+    LocalPlaybackPush PushLocalPlaybackPacket(uint32_t id,
+                                              std::unique_ptr<AudioStreamPacket>& packet);
+    bool GetLocalPlaybackPosition(uint32_t id, uint32_t& position_ms);
+    void SetLocalPlaybackPaused(uint32_t id, bool paused);
+    void CloseLocalPlayback(uint32_t id);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
@@ -194,6 +204,14 @@ private:
     static constexpr size_t kAudioTestingPacketCapacity =
         AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> audio_decode_queue_;
+    FixedQueue<std::unique_ptr<AudioStreamPacket>, 2> local_decode_queue_;
+    struct LocalPlayback {
+        uint32_t id = 0;
+        uint32_t position_ms = 0;
+        bool paused = false;
+        bool failed = false;
+    } local_playback_;
+    uint32_t next_local_playback_id_ = 0;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> audio_send_queue_;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity>
         audio_testing_queue_;
@@ -228,6 +246,7 @@ private:
     bool InitializeAudioEngine();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
+    void DiscardLocalPlaybackLocked();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();
 };

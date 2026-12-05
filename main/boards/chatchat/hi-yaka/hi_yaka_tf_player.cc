@@ -6,18 +6,29 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 bool HiYaKaTfPlayer::Start(const std::string& path) {
-    if (path.empty() || active_.exchange(true))
+    if (path.empty() || active_.exchange(true)) {
         return false;
+    }
     path_ = path;
     stop_ = false;
-    progress_ = 0;
-    state_ = State::Playing;
+    elapsed_ms_ = 0;
+    duration_ms_ = 0;
     auto& audio = Application::GetInstance().GetAudioService();
+    playback_id_ = audio.OpenLocalPlayback();
+    if (playback_id_ == 0) {
+        active_ = false;
+        state_ = State::Failed;
+        return false;
+    }
+
+    state_ = State::Playing;
     restore_wake_ = audio.IsWakeWordRunning();
     audio.EnableWakeWordDetection(false);
     if (xTaskCreate(
@@ -28,69 +39,133 @@ bool HiYaKaTfPlayer::Start(const std::string& path) {
             "yaka_tf_music", 6144, this, 3, nullptr) == pdPASS) {
         return true;
     }
+    audio.CloseLocalPlayback(playback_id_);
     active_ = false;
     state_ = State::Failed;
-    if (restore_wake_)
+    if (restore_wake_) {
         audio.EnableWakeWordDetection(true);
+    }
     return false;
 }
 
 void HiYaKaTfPlayer::TogglePause() {
     const auto current = state_.load();
-    if (current == State::Playing)
-        state_ = State::Paused;
-    else if (current == State::Paused)
-        state_ = State::Playing;
+    if (current == State::Playing || current == State::Paused) {
+        const bool pause = current == State::Playing;
+        Application::GetInstance().GetAudioService().SetLocalPlaybackPaused(playback_id_, pause);
+        state_ = pause ? State::Paused : State::Playing;
+    }
+}
+
+void HiYaKaTfPlayer::Stop() {
+    if (active_) {
+        stop_ = true;
+        Application::GetInstance().GetAudioService().CloseLocalPlayback(playback_id_);
+    }
+    state_ = State::Idle;
+    elapsed_ms_ = 0;
+    duration_ms_ = 0;
+}
+
+int HiYaKaTfPlayer::progress() const {
+    const uint32_t duration = duration_ms_;
+    return duration == 0
+               ? 0
+               : static_cast<int>(uint64_t{std::min(elapsed_ms(), duration)} * 100 / duration);
 }
 
 void HiYaKaTfPlayer::Play() {
     auto& app = Application::GetInstance();
     auto& audio = app.GetAudioService();
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path_.c_str(), "rb"),
-                                                       &std::fclose);
-    long length = 0;
-    if (file && std::fseek(file.get(), 0, SEEK_END) == 0) {
-        length = std::ftell(file.get());
-        if (std::fseek(file.get(), 0, SEEK_SET) != 0)
-            length = 0;
-    }
-    auto demux = std::make_unique<OggDemuxer>();
-    demux->OnPacket([&](const uint8_t* bytes, int rate, int duration, size_t size) {
-        while (!stop_) {
-            if (state_ != State::Paused) {
-                auto packet = std::make_unique<AudioStreamPacket>();
-                packet->sample_rate = rate;
-                packet->frame_duration = duration;
-                packet->payload.assign(bytes, bytes + size);
-                if (audio.PushPacketToDecodeQueue(std::move(packet)))
-                    return;
-            }
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-    });
-    std::array<uint8_t, 1024> buffer{};
-    long consumed = 0;
-    while (length > 0 && !stop_ && !demux->HasError()) {
-        const size_t read = std::fread(buffer.data(), 1, buffer.size(), file.get());
-        if (read == 0)
-            break;
-        demux->Process(buffer.data(), read);
-        consumed += read;
-        progress_ = static_cast<int>(static_cast<int64_t>(consumed) * 100 / length);
-    }
-    const bool ready = length > 0 && consumed == length && demux->Finish();
-    while (ready && !stop_ && !audio.IsPlaybackIdle())
-        vTaskDelay(pdMS_TO_TICKS(20));
-    if (stop_)
-        audio.ResetDecoder();
-    state_ = stop_ ? State::Idle : ready ? State::Finished : State::Failed;
-    app.Schedule([this]() {
+    const auto result = StreamTrack();
+    audio.CloseLocalPlayback(playback_id_);
+    app.Schedule([this, result]() {
         auto& app = Application::GetInstance();
-        if (restore_wake_ && (app.GetDeviceState() == kDeviceStateIdle ||
-                              app.GetDeviceState() == kDeviceStateActivating)) {
+        const auto state = app.GetDeviceState();
+        if (restore_wake_ && (state == kDeviceStateIdle || state == kDeviceStateActivating ||
+                              state == kDeviceStateWifiConfiguring)) {
             app.GetAudioService().EnableWakeWordDetection(true);
+        }
+        if (stop_) {
+            state_ = State::Idle;
+            elapsed_ms_ = 0;
+            duration_ms_ = 0;
+        } else {
+            state_ = result;
         }
         active_ = false;
     });
+}
+
+HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
+    auto& audio = Application::GetInstance().GetAudioService();
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path_.c_str(), "rb"),
+                                                       &std::fclose);
+    if (!file) {
+        return State::Failed;
+    }
+
+    const auto update_position = [&]() {
+        uint32_t position;
+        if (stop_ || !audio.GetLocalPlaybackPosition(playback_id_, position)) {
+            return false;
+        }
+        elapsed_ms_ = position;
+        return true;
+    };
+
+    auto demux = std::make_unique<OggDemuxer>();
+    uint32_t queued_ms = 0;
+    bool valid = true;
+    demux->OnPacket([&](const uint8_t* bytes, int rate, int duration, size_t size) {
+        if (!valid || stop_ || duration <= 0 ||
+            queued_ms > std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(duration)) {
+            valid = false;
+            return;
+        }
+        auto packet = std::make_unique<AudioStreamPacket>();
+        packet->sample_rate = rate;
+        packet->frame_duration = duration;
+        packet->media_position_ms = queued_ms + static_cast<uint32_t>(duration);
+        packet->payload.assign(bytes, bytes + size);
+        using Push = AudioService::LocalPlaybackPush;
+        while (update_position()) {
+            const auto result = audio.PushLocalPlaybackPacket(playback_id_, packet);
+            if (result == Push::Queued) {
+                queued_ms += static_cast<uint32_t>(duration);
+                return;
+            }
+            if (result == Push::Closed) {
+                break;
+            }
+            vTaskDelay(1);
+        }
+        valid = false;
+    });
+    std::array<uint8_t, 1024> buffer{};
+    while (valid && !demux->HasError() && update_position()) {
+        if (state_ == State::Paused) {
+            vTaskDelay(1);
+            continue;
+        }
+        const size_t read = std::fread(buffer.data(), 1, buffer.size(), file.get());
+        if (read == 0) {
+            break;
+        }
+        demux->Process(buffer.data(), read);
+    }
+    if (!valid || !std::feof(file.get()) || std::ferror(file.get()) || !demux->Finish()) {
+        return State::Failed;
+    }
+    duration_ms_ = queued_ms;
+    // Release the TF file before waiting for the final PCM block or a paused player.
+    file.reset();
+    while (update_position()) {
+        if (elapsed_ms() == queued_ms) {
+            return State::Finished;
+        }
+        vTaskDelay(1);
+    }
+    return State::Failed;
 }
 #endif

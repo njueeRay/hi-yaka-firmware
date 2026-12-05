@@ -21,7 +21,7 @@ constexpr int kWidth = 320;
 constexpr int kHeight = 172;
 constexpr int kHeaderEnd = 25;
 constexpr int kFooterStart = 145;
-constexpr const char* kTitles[] = {"小智对话", "音乐播放", "TF 卡", "姿态", "NFC", "设备"};
+constexpr const char* kTitles[] = {"小智对话", "音乐播放", "TF 卡", "姿态", "NFC", "设备", "录音"};
 constexpr const char* kStorageIcons[] = {LV_SYMBOL_DIRECTORY, LV_SYMBOL_AUDIO, LV_SYMBOL_LIST};
 constexpr const char* kDeviceIcons[] = {LV_SYMBOL_WIFI, LV_SYMBOL_BATTERY_2, LV_SYMBOL_SETTINGS};
 
@@ -134,6 +134,14 @@ void Glyph(lv_obj_t* parent, HiYaKaLauncher::Page page) {
             Box(parent, 18, 10, 6, 6, kWhite, 3);
             Box(parent, 6, 17, 6, 6, kWhite, 3);
             break;
+        case Page::Recorder: {
+            static constexpr lv_point_precise_t base[] = {{6, 13},  {6, 16},  {10, 20},
+                                                          {19, 20}, {23, 16}, {23, 13}};
+            Stroke(parent, base);
+            Box(parent, 10, 2, 10, 15, kWhite, 5);
+            Box(parent, 14, 20, 2, 6, kWhite);
+            break;
+        }
         case Page::Home:
             break;
     }
@@ -154,11 +162,31 @@ void HiYaKaLauncher::Show(Page page) {
     Render();
 }
 
-HiYaKaLauncher::Page HiYaKaLauncher::SelectedPage() const { return static_cast<Page>(focus_ + 1); }
+HiYaKaLauncher::Page HiYaKaLauncher::SelectedPage() const {
+    return second_home_page_ ? Page::Recorder : static_cast<Page>(focus_ + 1);
+}
+
+bool HiYaKaLauncher::ShowFirstHomePage() {
+    if (page_ != Page::Home || !second_home_page_)
+        return false;
+    second_home_page_ = false;
+    Render();
+    return true;
+}
 
 void HiYaKaLauncher::MoveFocus(hi_yaka::PhysicalKey key) {
     unsigned next = focus_;
     using K = hi_yaka::PhysicalKey;
+    if (second_home_page_) {
+        if (key == K::kLeft)
+            ShowFirstHomePage();
+        return;
+    }
+    if (key == K::kRight && focus_ % 3 == 2) {
+        second_home_page_ = true;
+        Render();
+        return;
+    }
     if (key == K::kLeft && focus_ % 3 > 0)
         --next;
     if (key == K::kRight && focus_ % 3 < 2)
@@ -205,6 +233,8 @@ void HiYaKaLauncher::Render() {
     Box(root_, 0, kHeaderEnd, kWidth, 1, kMuted);
     Box(root_, 0, kFooterStart, kWidth, 1, kMuted);
     if (page_ == Page::Home) {
+        Label(root_, second_home_page_ ? "< 2/2" : "1/2 >", 256, 147, 57, LV_TEXT_ALIGN_RIGHT,
+              text_font);
         for (int i = 0; i < 2; ++i) {
             const int x = 90 + i * 79;
             auto* badge = Box(root_, x, 150, 18, 16, kBackground, 3);
@@ -213,31 +243,39 @@ void HiYaKaLauncher::Render() {
             Label(badge, i == 0 ? "A" : "B", 0, 0, 16, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
             Label(root_, i == 0 ? "确认" : "返回", x + 24, 146, 50, LV_TEXT_ALIGN_LEFT, text_font);
         }
-        for (unsigned i = 0; i < tiles_.size(); ++i) {
+        const auto count = second_home_page_ ? 1 : tiles_.size();
+        for (unsigned i = 0; i < count; ++i) {
+            const auto app = second_home_page_ ? Page::Recorder : static_cast<Page>(i + 1);
             auto* tile = Box(root_, 5 + 104 * (i % 3), 31 + 54 * (i / 3), 101, 51, kTile, 6);
             tiles_[i] = tile;
-            SetFocus(tile, i == focus_);
+            SetFocus(tile, second_home_page_ || i == focus_);
             auto* icon = Box(tile, 35, 0, 30, 28, kTile);
             lv_obj_set_style_bg_opa(icon, LV_OPA_TRANSP, 0);
-            Glyph(icon, static_cast<Page>(i + 1));
-            Label(tile, kTitles[i], 3, 25, 92, LV_TEXT_ALIGN_CENTER, text_font);
+            Glyph(icon, app);
+            Label(tile, kTitles[static_cast<unsigned>(app) - 1], 3, 25, 92, LV_TEXT_ALIGN_CENTER,
+                  text_font);
         }
         return;
     }
     footer_ = Label(root_, "", 5, 146, 310, LV_TEXT_ALIGN_CENTER, text_font);
     rows_.fill(nullptr);
-    if (page_ == Page::Storage || page_ == Page::Device) {
+    if (page_ == Page::Storage || page_ == Page::Device || page_ == Page::Music ||
+        page_ == Page::Nfc) {
         const char* const* row_icons = page_ == Page::Storage ? kStorageIcons : kDeviceIcons;
         for (unsigned i = 0; i < rows_.size(); ++i) {
             rows_[i] = Box(root_, 8, 31 + 37 * i, 304, 32, kTile, 5);
-            Label(rows_[i], row_icons[i], 9, 7, 27, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
+            const char* icon = page_ == Page::Music ? LV_SYMBOL_AUDIO
+                               : page_ == Page::Nfc ? LV_SYMBOL_LIST
+                                                    : row_icons[i];
+            Label(rows_[i], icon, 9, 7, 27, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
             row_labels_[i] = Label(rows_[i], "", 46, 3, 218, LV_TEXT_ALIGN_LEFT, text_font);
             Label(rows_[i], LV_SYMBOL_RIGHT, 269, 7, 25, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
             Visible(rows_[i], false);
         }
     }
     illustration_ = Box(root_, 144, 38, 32, 29, kBackground);
-    if (page_ == Page::Music || page_ == Page::Nfc || page_ == Page::Motion) {
+    if (page_ == Page::Music || page_ == Page::Nfc || page_ == Page::Motion ||
+        page_ == Page::Recorder) {
         Glyph(illustration_, page_);
     }
     title_ = Label(root_, "", 10, 69, 300, LV_TEXT_ALIGN_CENTER, text_font);
@@ -286,14 +324,14 @@ void HiYaKaLauncher::ShowStatus(bool online, bool card_ready, int battery) {
 
 void HiYaKaLauncher::ShowList(const std::array<std::string, 3>& rows, unsigned selected,
                               const char* footer) {
-    if (!root_ || (page_ != Page::Storage && page_ != Page::Device))
+    if (!root_ || !rows_.front())
         return;
     Visible(title_, false);
     Visible(detail_, false);
     Visible(illustration_, false);
     Visible(progress_, false);
     for (unsigned i = 0; i < rows_.size(); ++i) {
-        Visible(rows_[i], true);
+        Visible(rows_[i], !rows[i].empty());
         SetFocus(rows_[i], i == selected);
         SetText(row_labels_[i], rows[i].c_str());
     }
@@ -301,7 +339,7 @@ void HiYaKaLauncher::ShowList(const std::array<std::string, 3>& rows, unsigned s
 }
 
 void HiYaKaLauncher::ShowDetail(const std::string& heading, const std::string& detail,
-                                const char* footer, int progress) {
+                                const char* footer, int progress, bool wrap) {
     if (!root_ || page_ == Page::Home || page_ == Page::Voice)
         return;
     for (auto* row : rows_) {
@@ -310,7 +348,13 @@ void HiYaKaLauncher::ShowDetail(const std::string& heading, const std::string& d
     }
     Visible(title_, true);
     Visible(detail_, true);
-    Visible(illustration_, true);
+    Visible(illustration_, !wrap);
+    if (page_ == Page::Nfc) {
+        lv_obj_set_y(title_, wrap ? 34 : 69);
+        lv_obj_set_y(detail_, wrap ? 63 : 99);
+        lv_obj_set_height(detail_, wrap ? 76 : LV_SIZE_CONTENT);
+        lv_label_set_long_mode(detail_, wrap ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+    }
     if (page_ == Page::Motion) {
         for (auto* card : axis_cards_)
             Visible(card, false);
