@@ -224,7 +224,7 @@ public:
         if (!BoxAudioCodec::InputData(data))
             return false;
         std::lock_guard<std::mutex> lock(input_tap_mutex_);
-        if (input_tap_ == nullptr || input_tap_overflow_)
+        if (!input_tap_accepting_ || input_tap_overflow_)
             return true;
         const size_t bytes = data.size() * sizeof(int16_t);
         if (xStreamBufferSpacesAvailable(input_tap_) < bytes ||
@@ -247,6 +247,7 @@ public:
             if (input_tap_ == nullptr)
                 return false;
             input_tap_overflow_ = false;
+            input_tap_accepting_ = true;
         }
         Application::GetInstance().GetAudioService().EnableLocalRecording(true);
         return true;
@@ -269,8 +270,20 @@ public:
         return input_tap_overflow_ ? TapRead::Overflow : TapRead::Ok;
     }
 
-    bool StopInputTap() {
+    void FreezeInputTap() {
+        {
+            std::lock_guard<std::mutex> lock(input_tap_mutex_);
+            input_tap_accepting_ = false;
+        }
         Application::GetInstance().GetAudioService().EnableLocalRecording(false);
+    }
+
+    size_t ReadRemainingInputTap(std::vector<int16_t>& data) {
+        return xStreamBufferReceive(input_tap_, data.data(), data.size() * sizeof(int16_t), 0) /
+               sizeof(int16_t);
+    }
+
+    bool ReleaseInputTap() {
         std::lock_guard<std::mutex> lock(input_tap_mutex_);
         vStreamBufferDelete(input_tap_);
         input_tap_ = nullptr;
@@ -384,6 +397,7 @@ private:
     std::mutex input_tap_mutex_;
     StreamBufferHandle_t input_tap_ = nullptr;
     std::atomic<bool> input_tap_overflow_{false};
+    bool input_tap_accepting_ = false;
 #endif
 #if !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
     HiYaKaWavWriter writer_;
@@ -2036,7 +2050,12 @@ private:
                 std::array<int, 2> channel_peaks{};
                 std::array<uint64_t, 2> channel_squares{};
                 bool complete = false;
-                const std::size_t frames_per_chunk = user_recording ? 640 : 320;
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                // Group several PCM frames per FAT write without growing the input ring.
+                const std::size_t frames_per_chunk = meter_only ? 320 : 2048;
+#else
+                constexpr std::size_t frames_per_chunk = 320;
+#endif
                 constexpr uint32_t kMaximumSeconds = 180;
                 constexpr uint32_t kProbeSeconds = 4;
                 const uint32_t maximum_seconds =
@@ -2079,10 +2098,40 @@ private:
                                      static_cast<unsigned>(channels));
                         }
                     }
-                    std::vector<int16_t> samples(frames_per_chunk * channels, 0);
+                    const auto batch_samples = frames_per_chunk * channels;
+                    std::vector<int16_t> samples(batch_samples);
+                    const auto store_samples = [&](size_t count) {
+                        if (!meter_only) {
+                            const auto started_at = esp_timer_get_time();
+                            const bool appended = writer.Append(samples.data(), count);
+                            max_write_us =
+                                std::max(max_write_us, esp_timer_get_time() - started_at);
+                            if (!appended) {
+                                failure = "TF 卡写入失败";
+                                ESP_LOGE(TAG, "BRINGUP MIC WAV append failed");
+                                return false;
+                            }
+                        }
+                        if (meter_only) {
+                            for (size_t i = 0; i < count; ++i) {
+                                const int sample = samples[i];
+                                const size_t channel = i % channel_peaks.size();
+                                channel_peaks[channel] =
+                                    std::max(channel_peaks[channel], std::abs(sample));
+                                channel_squares[channel] += static_cast<uint64_t>(sample * sample);
+                            }
+                        } else {
+                            for (size_t i = 0; i < count; ++i)
+                                peak = std::max(peak, std::abs(static_cast<int>(samples[i])));
+                        }
+                        samples_written += count;
+                        return true;
+                    };
                     bool read_ok = capture_started;
                     while (read_ok && !self->lab_record_stop_requested_.load() &&
                            samples_written < sample_limit) {
+                        samples.resize(
+                            std::min<uint64_t>(batch_samples, sample_limit - samples_written));
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
                         using TapRead = HiYaKaDiagnosticAudioCodec::TapRead;
                         const auto tap = diagnostic->ReadInputTap(samples);
@@ -2097,42 +2146,24 @@ private:
                         if (!read)
                             ESP_LOGE(TAG, "BRINGUP MIC codec read failed");
 #endif
-                        if (!read) {
-                            read_ok = false;
-                            break;
-                        }
-                        if (!meter_only) {
-                            const auto started_at = esp_timer_get_time();
-                            const bool appended = writer.Append(samples.data(), samples.size());
-                            max_write_us =
-                                std::max(max_write_us, esp_timer_get_time() - started_at);
-                            if (!appended) {
-                                failure = "TF 卡写入失败";
-                                ESP_LOGE(TAG, "BRINGUP MIC WAV append failed");
-                                read_ok = false;
-                                break;
-                            }
-                        }
-                        if (meter_only) {
-                            for (size_t i = 0; i < samples.size(); ++i) {
-                                const int sample = samples[i];
-                                const size_t channel = i % channel_peaks.size();
-                                channel_peaks[channel] =
-                                    std::max(channel_peaks[channel], std::abs(sample));
-                                channel_squares[channel] += static_cast<uint64_t>(sample * sample);
-                            }
-                        } else {
-                            for (int16_t sample : samples) {
-                                peak = std::max(peak, std::abs(static_cast<int>(sample)));
-                            }
-                        }
-                        samples_written += samples.size();
+                        read_ok = read && store_samples(samples.size());
                     }
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
-                    if (capture_started && !diagnostic->StopInputTap() && read_ok) {
-                        failure = "录音缓冲已满";
-                        ESP_LOGE(TAG, "BRINGUP MIC input overflow at stop");
-                        read_ok = false;
+                    if (capture_started) {
+                        diagnostic->FreezeInputTap();
+                        while (read_ok && user_recording && samples_written < sample_limit) {
+                            samples.resize(
+                                std::min<uint64_t>(batch_samples, sample_limit - samples_written));
+                            const size_t count = diagnostic->ReadRemainingInputTap(samples);
+                            if (count == 0)
+                                break;
+                            read_ok = store_samples(count);
+                        }
+                        if (!diagnostic->ReleaseInputTap() && read_ok) {
+                            failure = "录音缓冲已满";
+                            ESP_LOGE(TAG, "BRINGUP MIC input overflow at stop");
+                            read_ok = false;
+                        }
                     }
 #else
                     self->audio_codec_->EnableInput(false);
