@@ -36,6 +36,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -450,6 +451,7 @@ class HiYaKaBoard : public WifiBoard {
     bool launcher_recorder_from_storage_ = false;
     unsigned launcher_selection_ = 0;
     int launcher_detail_ = -1;
+    HiYaKaFeedback::Preview launcher_effect_state_ = HiYaKaFeedback::Preview::Ready;
     std::size_t launcher_track_ = 0;
     std::vector<std::string> launcher_tracks_;
     std::string launcher_nfc_heading_;
@@ -638,6 +640,8 @@ class HiYaKaBoard : public WifiBoard {
 
     void OpenLauncherPage(LauncherPage page) {
         const auto previous = launcher_.page();
+        if (previous == LauncherPage::Effects && page != LauncherPage::Effects && feedback_)
+            feedback_->StopPreview();
         {
             DisplayLockGuard lock(display_.get());
             if (!lock)
@@ -931,6 +935,102 @@ class HiYaKaBoard : public WifiBoard {
         return true;
     }
 
+    struct EffectPreset {
+        HiYaKaFeedback::Effect effect;
+        const char* name;
+    };
+
+    std::span<const EffectPreset> LauncherEffectPresets() const {
+        using Effect = HiYaKaFeedback::Effect;
+        static constexpr EffectPreset light[] = {{Effect::StatusRgb, "状态灯红绿蓝"},
+                                                 {Effect::ArrayChase, "五灯逐颗点亮"}};
+        static constexpr EffectPreset motor[] = {{Effect::ShortPulse, "单短振 80 ms"},
+                                                 {Effect::DoublePulse, "双短振"}};
+        static constexpr EffectPreset combined[] = {{Effect::YellowPulse, "黄灯配短振"}};
+        switch (launcher_detail_) {
+            case 0:
+                return light;
+            case 1:
+                return motor;
+            case 2:
+                return combined;
+            default:
+                return {};
+        }
+    }
+
+    void ShowLauncherEffects() {
+        using Preview = HiYaKaFeedback::Preview;
+        if (!feedback_ || launcher_timer_ == nullptr) {
+            launcher_.ShowDetail("效果不可用", "", "B 返回");
+            return;
+        }
+        const auto presets = LauncherEffectPresets();
+        if (presets.empty()) {
+            launcher_.ShowList({"灯光", "振动", "组合"}, launcher_selection_, "A 打开    B 返回");
+            return;
+        }
+        if (launcher_effect_state_ == Preview::Playing) {
+            launcher_.ShowDetail(presets[launcher_selection_].name, "正在预览", "A 停止    B 返回");
+            return;
+        }
+        const char* footer = "A 预览    B 返回";
+        switch (launcher_effect_state_) {
+            case Preview::Done:
+                footer = "预览完成    A 重播    B 返回";
+                break;
+            case Preview::Failed:
+                footer = "预览失败    A 重试    B 返回";
+                break;
+            case Preview::Busy:
+                footer = "设备忙    A 重试    B 返回";
+                break;
+            default:
+                break;
+        }
+        std::array<std::string, 3> rows{};
+        for (size_t i = 0; i < presets.size(); ++i)
+            rows[i] = presets[i].name;
+        launcher_.ShowList(rows, launcher_selection_, footer);
+    }
+
+    bool HandleLauncherEffectsKey(hi_yaka::PhysicalKey key) {
+        using K = hi_yaka::PhysicalKey;
+        using Preview = HiYaKaFeedback::Preview;
+        if (key == K::kBack) {
+            if (launcher_detail_ < 0)
+                return false;
+            if (feedback_)
+                feedback_->StopPreview();
+            launcher_effect_state_ = Preview::Ready;
+            launcher_selection_ = launcher_detail_;
+            launcher_detail_ = -1;
+            return true;
+        }
+        if (!feedback_ || launcher_timer_ == nullptr)
+            return true;
+        if (launcher_effect_state_ == Preview::Playing) {
+            if (key == K::kConfirm)
+                feedback_->StopPreview();
+            return true;
+        }
+        const auto presets = LauncherEffectPresets();
+        const size_t count = presets.empty() ? 3 : presets.size();
+        if ((key == K::kUp || key == K::kLeft) && launcher_selection_ > 0)
+            --launcher_selection_;
+        else if ((key == K::kDown || key == K::kRight) && launcher_selection_ + 1 < count)
+            ++launcher_selection_;
+        else if (key == K::kConfirm) {
+            if (presets.empty()) {
+                launcher_detail_ = launcher_selection_;
+                launcher_selection_ = 0;
+            } else {
+                feedback_->StartPreview(presets[launcher_selection_].effect);
+            }
+        }
+        return true;
+    }
+
     void PlayLauncherRecording(const std::string& name) {
         if (lab_record_active_.load())
             return;
@@ -954,6 +1054,8 @@ class HiYaKaBoard : public WifiBoard {
             OpenLauncherPage(Page::Voice);
         }
         const auto page = launcher_.page();
+        if (page == Page::Effects && feedback_)
+            launcher_effect_state_ = feedback_->TickPreview();
         const bool online = WifiManager::GetInstance().IsConnected();
         const bool card = storage_ && storage_->ready();
         int battery = -1;
@@ -1028,6 +1130,9 @@ class HiYaKaBoard : public WifiBoard {
             case Page::Recorder:
                 ShowLauncherRecorder(card);
                 break;
+            case Page::Effects:
+                ShowLauncherEffects();
+                break;
             case Page::Motion:
                 if (launcher_motion_ok_ && !imu_monitoring_.load())
                     launcher_.ShowMotion(launcher_motion_.acceleration_g,
@@ -1086,6 +1191,8 @@ class HiYaKaBoard : public WifiBoard {
             launcher_provisioning_ = LauncherProvisioning::StartingInBackground;
         const auto page = launcher_.page();
         if (page == Page::Recorder && HandleLauncherRecorderKey(key))
+            return;
+        if (page == Page::Effects && HandleLauncherEffectsKey(key))
             return;
         if (key == K::kBack) {
             if (page == Page::Home) {

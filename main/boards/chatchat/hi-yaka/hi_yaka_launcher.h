@@ -13,7 +13,17 @@
 
 class HiYaKaLauncher {
 public:
-    enum class Page : uint8_t { Home, Voice, Music, Storage, Motion, Nfc, Device, Recorder };
+    enum class Page : uint8_t {
+        Home,
+        Voice,
+        Music,
+        Storage,
+        Motion,
+        Nfc,
+        Device,
+        Recorder,
+        Effects
+    };
 
     void Initialize(Display& display);
     void Show(Page page);
@@ -59,6 +69,7 @@ private:
     Page page_ = Page::Home;
     unsigned focus_ = 0;
     bool second_home_page_ = false;
+    unsigned second_page_focus_ = 0;
     bool online_ = false;
     bool card_ready_ = false;
     int battery_percent_ = -1;
