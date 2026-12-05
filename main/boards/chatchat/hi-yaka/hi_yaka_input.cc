@@ -26,8 +26,14 @@ constexpr std::array<LadderWindow, 6> kLadderWindows{{
 
 constexpr std::array<hi_yaka::PhysicalKey, 8> kPhysicalKeys{{
     hi_yaka::PhysicalKey::kUp,
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    // v3 POWER page: LEFT is after R35 and DOWN after R36.
+    hi_yaka::PhysicalKey::kLeft,
+    hi_yaka::PhysicalKey::kDown,
+#else
     hi_yaka::PhysicalKey::kDown,
     hi_yaka::PhysicalKey::kLeft,
+#endif
     hi_yaka::PhysicalKey::kRight,
     hi_yaka::PhysicalKey::kConfirm,
     hi_yaka::PhysicalKey::kBack,

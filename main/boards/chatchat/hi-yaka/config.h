@@ -4,6 +4,7 @@
 #include <driver/gpio.h>
 #include <driver/i2c_types.h>
 #include <esp_adc/adc_oneshot.h>
+#include <sdkconfig.h>
 
 // M1 uses a dummy codec. These rates are placeholders for the application
 // interface and are not the final HiYaKa audio contract.
@@ -49,10 +50,20 @@
 // ST7789 serial path uses PARLIO so SPI2 remains dedicated to the TF card.
 // CS/DC/RST/BL are not direct MCU GPIOs and must only be driven through
 // HiYaKaPca9557.
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+#define YAKA_LCD_PIXEL_CLOCK_HZ (40 * 1000 * 1000)
+// ZJY-LBS147TC-IG01: pad 9 SCL, pad 10 SDA. CS remains on PCA9557 IO6.
+#define YAKA_LCD_MOSI_GPIO GPIO_NUM_7
+#define YAKA_LCD_SCLK_GPIO GPIO_NUM_6
+#define YAKA_LCD_WIDTH 172
+#define YAKA_LCD_VIEW_GAP_Y 34  // Centered in 240 controller columns; verify on board.
+#else
+#define YAKA_LCD_PIXEL_CLOCK_HZ (10 * 1000 * 1000)
 #define YAKA_LCD_MOSI_GPIO GPIO_NUM_6
 #define YAKA_LCD_SCLK_GPIO GPIO_NUM_7
-#define YAKA_LCD_PIXEL_CLOCK_HZ (10 * 1000 * 1000)
 #define YAKA_LCD_WIDTH 200
+#define YAKA_LCD_VIEW_GAP_Y 20
+#endif
 #define YAKA_LCD_HEIGHT 320
 // The glass is mounted with its 320-pixel side horizontal on HiYaKa.
 #define YAKA_LCD_VIEW_WIDTH YAKA_LCD_HEIGHT
@@ -60,7 +71,6 @@
 // ST7789 has 240 columns of RAM while this glass exposes 200. The centered
 // 20-pixel offset removed the visible edge noise on the current panel.
 #define YAKA_LCD_VIEW_GAP_X 0
-#define YAKA_LCD_VIEW_GAP_Y 20
 #define YAKA_LCD_OFFSET_X 0
 #define YAKA_LCD_OFFSET_Y 0
 

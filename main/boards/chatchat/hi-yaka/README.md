@@ -1,8 +1,32 @@
 # ChatChat HiYaKa 板型
 
-状态：`M1 安全基线 + M2–M5 实板前 L0 适配`。本目录不是完整产品固件，也不代表任何外设已经通过实板验证。
+这里维护旧板安全基线、实验室诊断和 HiYaKa V3 首板验收候选。
 
 命名说明：板子的对外名称统一为 HiYaKa，所属组织为 ChatChat；全小写短横线形式用 `hi-yaka`，全大写下划线形式用 `HI_YAKA`。
+
+## 新板首件镜像
+
+`hi-yaka-lab-first-article` 以现有 Lab 功能为基础，仅在实装与本次接口相符的样机使用。2026-12-04 经 EasyEDA Agent `127.0.0.1:60832` 只读核对原理图及 PCB 元件清单。烧录前仍须用本批下单资料和实装确认身份。
+
+- LCD `ZJY-LBS147TC-IG01`，SCLK=GPIO6，MOSI=GPIO7，横屏 320×172。GPIO 诊断路径独立于 TF 的 SPI2。LCD_CS 经 PCA9557 IO6，GPIO21 保留五灯链。IO0 经 R87 外部上拉控制背光。先发首帧再开背光，显示五色和边框。偏移 34、方向与反相均须用四边、颜色和实屏文字确认。
+- `NS4150B` 从 `VOUT` 供电，GPIO23 经 `PA_EN` 控制。首次上电及 ROM 下载阶段先确认 CTRL 释放前保持关闭，并查看电流和温度。固件默认保持 PA 低电平；完成供电检查后长按 `ACT_A` 触发一次约 100 ms 的低幅 PCM，启用窗口由定时器兜底。日志中的 DMA 写入成功仍需以实际发声验收。
+- PN532 使用板载 I²C `0x24`，工程中 SET0 上拉至 `VREF`、SET1 下拉至 GND、PVDD 来自 `SYS_3V3`。首启日志对五个预期地址分别记录空闲后首试和紧接重试，随后复用现有版本查询和 SAM。短按 `ACT_A` 开始最多 10 秒的寻卡，贴卡以及无卡超时需实测。
+- `ACT_B` 复用双麦录音和 TF 写入，`PWR_A` 复用马达和黄灯，短按 `PWR_B` 采集约 5 秒 IMU。其余按键、灯阵、网络、存储、续航与并发状态按现有模块矩阵分阶段记录。
+
+### V3 首板集成候选
+
+`hi-yaka-v3` 使用新版接线、PARLIO 横屏、实体键应用首页、原生小智会话和 WakeNet9s「你好小智」。TF、IMU 和 NFC 的应用由首页进入，TF 录音和唤醒共用音频输入。五色、白框和短音验证使用诊断构建 `hi-yaka-lab-first-article`。集成候选保留首板诊断串口和供电保护，保留配网及语音服务，暂禁自动 OTA。
+
+在云端 ESP-IDF 6.1 构建。基准容器为 `espressif/idf@sha256:81893c71bb5e570088901f21def8684c25cd2a9020281bd01b843a7655edb18c`，SDK 提交为 `fff9895c82d`。该 SDK 需先在构建容器内应用证书包对齐回移。镜像销毁后补丁随该容器释放。修复来源见 [Espressif e44c357](https://github.com/espressif/esp-idf/commit/e44c357a020feefae1a5eefd041573fdf109dd70)。
+
+```sh
+test "$(git -C "$IDF_PATH" rev-parse --short=11 HEAD)" = fff9895c82d
+git -C "$IDF_PATH" apply --check "$PWD/scripts/patches/esp-idf-v6.1-e44c357.patch"
+git -C "$IDF_PATH" apply "$PWD/scripts/patches/esp-idf-v6.1-e44c357.patch"
+python3 scripts/build.py chatchat/hi-yaka --name hi-yaka-v3 --wake-word nihaoxiaozhi
+```
+
+按同一构建的烧录参数使用应用和模型资源。验收时记录实际板型和 SHA，确认双麦、唤醒、完整语音、横屏和四方向、TF、NFC、IMU、反馈及电源。旧诊断镜像与 `hi-yaka-v3` 使用独立的 OTA 板型名称，旧镜像的现场结果单独留档。
 
 ## M1 已接入
 

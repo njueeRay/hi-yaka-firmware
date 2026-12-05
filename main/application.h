@@ -1,10 +1,11 @@
 #ifndef _APPLICATION_H_
 #define _APPLICATION_H_
 
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
-#include <esp_timer.h>
+#include <sdkconfig.h>
 
 #include <string>
 #include <mutex>
@@ -107,6 +108,9 @@ public:
      * Sends MAIN_EVENT_STOP_LISTENING to be handled in Run()
      */
     void StopListening();
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    void CloseLauncherVoiceSession();
+#endif
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
@@ -153,7 +157,9 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
-
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    bool voice_activation_complete_ = false;
+#endif
 
     // Event handlers
     void HandleStateChangedEvent();

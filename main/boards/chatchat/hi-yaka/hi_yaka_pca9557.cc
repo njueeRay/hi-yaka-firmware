@@ -42,7 +42,13 @@ esp_err_t HiYaKaPca9557::WriteRegisterLocked(uint8_t reg, uint8_t value) {
     const uint8_t data[] = {reg, value};
     esp_err_t result = ESP_FAIL;
     for (int attempt = 1; attempt <= kRegisterWriteAttempts; ++attempt) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        ++transaction_sequence_;
+#endif
         result = i2c_master_transmit(device_, data, sizeof(data), 100);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        ++transaction_sequence_;
+#endif
         if (result == ESP_OK) {
             return ESP_OK;
         }
@@ -64,7 +70,14 @@ esp_err_t HiYaKaPca9557::ReadRegisterLocked(uint8_t reg, uint8_t* value) {
     if (device_ == nullptr || value == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    return i2c_master_transmit_receive(device_, &reg, 1, value, 1, 100);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    ++transaction_sequence_;
+#endif
+    const esp_err_t result = i2c_master_transmit_receive(device_, &reg, 1, value, 1, 100);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    ++transaction_sequence_;
+#endif
+    return result;
 }
 
 esp_err_t HiYaKaPca9557::WriteOutputLocked(uint8_t output) {

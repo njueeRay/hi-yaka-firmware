@@ -29,7 +29,8 @@ HiYaKaWavWriter::~HiYaKaWavWriter() {
     Close();
 }
 
-bool HiYaKaWavWriter::Open(const char* path, uint32_t sample_rate, uint16_t channels) {
+bool HiYaKaWavWriter::Open(const char* path, uint32_t sample_rate, uint16_t channels,
+                           bool exclusive) {
     if (file_ != nullptr || path == nullptr || sample_rate == 0 || channels == 0) {
         return false;
     }
@@ -37,7 +38,7 @@ bool HiYaKaWavWriter::Open(const char* path, uint32_t sample_rate, uint16_t chan
         ESP_LOGE(kTag, "cannot create %s: errno=%d", kDiagnosticsDirectory, errno);
         return false;
     }
-    file_ = std::fopen(path, "wb");
+    file_ = std::fopen(path, exclusive ? "wbx" : "wb");
     if (file_ == nullptr) {
         ESP_LOGE(kTag, "cannot open %s: errno=%d", path, errno);
         return false;

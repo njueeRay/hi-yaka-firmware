@@ -1,6 +1,5 @@
-#include "wifi_board.h"
-#include "backlight.h"
 #include "application.h"
+#include "backlight.h"
 #include "codecs/box_audio_codec.h"
 #include "codecs/dummy_audio_codec.h"
 #include "config.h"
@@ -10,24 +9,39 @@
 #include "hi_yaka_expander_lcd_io.h"
 #include "hi_yaka_feedback.h"
 #include "hi_yaka_input.h"
+#include "hi_yaka_launcher.h"
 #include "hi_yaka_pca9557.h"
 #include "hi_yaka_pn532.h"
 #include "hi_yaka_qmi8658a.h"
 #include "hi_yaka_storage.h"
+#include "hi_yaka_tf_player.h"
 #include "hi_yaka_wav_writer.h"
 #include "recording_store.h"
 #include "runtime_adapter.h"
+#include "wifi_board.h"
 
+#include <inttypes.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <inttypes.h>
 #include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <sdkconfig.h>
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+#include <esp_crc.h>
+#include <mbedtls/base64.h>
+#include <unistd.h>
+#endif
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
@@ -40,10 +54,19 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+#include <esp_vfs_fat.h>
+#include <dirent.h>
+#include <freertos/stream_buffer.h>
+#include <sys/stat.h>
+#include <wifi_manager.h>
+#endif
 
 #define TAG "HiYaKa"
 
@@ -127,7 +150,7 @@ private:
 };
 
 #if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
-void LogI2sPadEdges(const char* signal, gpio_num_t pin, uint32_t sample_us) {
+void LogPadEdges(const char* bus, const char* signal, gpio_num_t pin, uint32_t sample_us) {
     pcnt_unit_config_t unit_config = {};
     unit_config.high_limit = 30000;
     unit_config.low_limit = -1;
@@ -179,16 +202,81 @@ void LogI2sPadEdges(const char* signal, gpio_num_t pin, uint32_t sample_us) {
     if (unit != nullptr) {
         pcnt_del_unit(unit);
     }
-    ESP_LOGI(TAG, "BRINGUP I2S pad edges: %s GPIO%d result=%s rising=%d elapsed_us=%lld",
+    ESP_LOGI(TAG, "BRINGUP %s pad edges: %s GPIO%d result=%s rising=%d elapsed_us=%lld", bus,
              signal, static_cast<int>(pin), esp_err_to_name(result), rising_edges,
              static_cast<long long>(elapsed_us));
+}
+
+[[maybe_unused]] void LogI2sPadEdges(const char* signal, gpio_num_t pin, uint32_t sample_us) {
+    LogPadEdges("I2S", signal, pin, sample_us);
 }
 
 class HiYaKaDiagnosticAudioCodec final : public BoxAudioCodec {
 public:
     using BoxAudioCodec::BoxAudioCodec;
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    // Wake and the lab recorder share the AudioService input read. The writer
+    // task receives copies without holding up I2S or writing to TF on that path.
+    bool InputData(std::vector<int16_t>& data) override {
+        if (!BoxAudioCodec::InputData(data))
+            return false;
+        std::lock_guard<std::mutex> lock(input_tap_mutex_);
+        if (input_tap_ == nullptr || input_tap_overflow_)
+            return true;
+        const size_t bytes = data.size() * sizeof(int16_t);
+        if (xStreamBufferSpacesAvailable(input_tap_) < bytes ||
+            xStreamBufferSend(input_tap_, data.data(), bytes, 0) != bytes) {
+            input_tap_overflow_ = true;
+        }
+        return true;
+    }
+
+    bool StartInputTap() {
+        {
+            std::lock_guard<std::mutex> lock(input_tap_mutex_);
+            if (input_tap_ != nullptr)
+                return false;
+            constexpr size_t kBufferMs = 120;
+            const size_t bytes =
+                input_sample_rate() * input_channels() * sizeof(int16_t) * kBufferMs / 1000;
+            input_tap_ = xStreamBufferCreate(bytes, 1);
+            if (input_tap_ == nullptr)
+                return false;
+            input_tap_overflow_ = false;
+        }
+        Application::GetInstance().GetAudioService().EnableLocalRecording(true);
+        return true;
+    }
+
+    bool ReadInputTap(std::vector<int16_t>& data) {
+        if (input_tap_overflow_)
+            return false;
+        auto* dest = reinterpret_cast<uint8_t*>(data.data());
+        const size_t bytes = data.size() * sizeof(int16_t);
+        const int64_t deadline = esp_timer_get_time() + 250000;
+        for (size_t offset = 0; offset < bytes;) {
+            if (input_tap_overflow_ || esp_timer_get_time() >= deadline)
+                return false;
+            offset +=
+                xStreamBufferReceive(input_tap_, dest + offset, bytes - offset, pdMS_TO_TICKS(30));
+        }
+        return !input_tap_overflow_;
+    }
+
+    bool StopInputTap() {
+        Application::GetInstance().GetAudioService().EnableLocalRecording(false);
+        std::lock_guard<std::mutex> lock(input_tap_mutex_);
+        vStreamBufferDelete(input_tap_);
+        input_tap_ = nullptr;
+        return !input_tap_overflow_;
+    }
+#endif
+
     void OutputData(std::vector<int16_t>& data) override {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        std::lock_guard<std::mutex> lock(output_mutex_);
+#endif
         BoxAudioCodec::OutputData(data);
         if (capture_complete_ || data.empty()) {
             return;
@@ -215,6 +303,9 @@ public:
     }
 
     void EnableOutput(bool enable) override {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        std::lock_guard<std::mutex> lock(output_mutex_);
+#endif
         BoxAudioCodec::EnableOutput(enable);
         if (!enable && writer_.open()) {
             writer_.Close();
@@ -222,7 +313,69 @@ public:
         }
     }
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    void PlaySpeakerProbe() {
+        std::lock_guard<std::mutex> lock(output_mutex_);
+        const auto state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateIdle && state != kDeviceStateWifiConfiguring) {
+            ESP_LOGW(TAG, "speaker probe skipped: application state=%d", static_cast<int>(state));
+            return;
+        }
+
+        const bool was_enabled = output_enabled();
+        BoxAudioCodec::EnableOutput(true);
+        if (!output_enabled()) {
+            ESP_LOGE(TAG, "speaker probe skipped: digital output is unavailable");
+            return;
+        }
+        constexpr size_t kToneSamples = AUDIO_OUTPUT_SAMPLE_RATE / 10;
+        constexpr std::array<int16_t, 16> kCycle = {0,     588,   1086,  1419, 1536,  1419,
+                                                    1086,  588,   0,     -588, -1086, -1419,
+                                                    -1536, -1419, -1086, -588};
+        std::array<int16_t, kToneSamples> tone{};
+        for (size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = kCycle[i % kCycle.size()];
+        }
+
+        esp_timer_create_args_t timer_args{};
+        timer_args.callback = [](void*) { gpio_set_level(YAKA_AUDIO_PA_ENABLE_GPIO, 0); };
+        timer_args.name = "hi_yaka_pa_off";
+        esp_timer_handle_t cutoff = nullptr;
+        esp_err_t result = esp_timer_create(&timer_args, &cutoff);
+        if (result == ESP_OK)
+            result = esp_timer_start_once(cutoff, 350000);
+        if (result == ESP_OK) {
+            result = esp_timer_is_active(cutoff) ? gpio_set_level(YAKA_AUDIO_PA_ENABLE_GPIO, 1)
+                                                 : ESP_ERR_TIMEOUT;
+        }
+        size_t written = 0;
+        if (result == ESP_OK && esp_timer_is_active(cutoff)) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            result = i2s_channel_write(tx_handle_, tone.data(), sizeof(tone), &written, 150);
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
+        const esp_err_t off_result = gpio_set_level(YAKA_AUDIO_PA_ENABLE_GPIO, 0);
+        if (cutoff != nullptr) {
+            esp_timer_stop(cutoff);
+            esp_timer_delete(cutoff);
+        }
+        if (!was_enabled)
+            BoxAudioCodec::EnableOutput(false);
+        ESP_LOGI(TAG, "BRINGUP speaker probe: result=%s bytes=%u/%u pa_off=%s",
+                 esp_err_to_name(result), static_cast<unsigned>(written),
+                 static_cast<unsigned>(sizeof(tone)), esp_err_to_name(off_result));
+    }
+#endif
+
 private:
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    std::mutex output_mutex_;
+#endif
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    std::mutex input_tap_mutex_;
+    StreamBufferHandle_t input_tap_ = nullptr;
+    std::atomic<bool> input_tap_overflow_{false};
+#endif
     HiYaKaWavWriter writer_;
     bool capture_attempted_ = false;
     bool capture_complete_ = false;
@@ -232,6 +385,349 @@ private:
 }  // namespace
 
 class HiYaKaBoard : public WifiBoard {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    using LauncherPage = HiYaKaLauncher::Page;
+    HiYaKaLauncher launcher_;
+    HiYaKaTfPlayer player_;
+    esp_timer_handle_t launcher_timer_ = nullptr;
+    std::atomic<bool> launcher_tick_queued_{false};
+    bool launcher_active_ = false;
+    bool launcher_gyro_ = false;
+    bool launcher_provisioning_visible_ = false;
+    bool launcher_music_from_storage_ = false;
+    unsigned launcher_selection_ = 0;
+    int launcher_detail_ = -1;
+    std::size_t launcher_track_ = 0;
+    std::vector<std::string> launcher_tracks_;
+    std::string launcher_nfc_result_;
+    std::string launcher_last_key_;
+    enum LauncherIo : uint32_t { kListTracks = 1, kReadSpace = 2, kReadMotion = 4 };
+    TaskHandle_t launcher_io_task_ = nullptr;
+    uint32_t launcher_io_pending_ = 0;
+    bool launcher_space_requested_ = false;
+    bool launcher_space_ok_ = false;
+    uint64_t launcher_space_total_ = 0;
+    uint64_t launcher_space_free_ = 0;
+    bool launcher_motion_ok_ = false;
+    HiYaKaImuSample launcher_motion_{};
+
+    std::vector<std::string> ListLauncherTracks() {
+        std::vector<std::string> tracks;
+        if (!storage_ || !storage_->ready())
+            return tracks;
+        const char* directories[] = {"/sdcard/music", "/sdcard"};
+        for (const char* directory : directories) {
+            DIR* opened = opendir(directory);
+            if (!opened)
+                continue;
+            while (const auto* entry = readdir(opened)) {
+                std::string_view name(entry->d_name);
+                if (name.empty() || name.front() == '.' ||
+                    !(name.ends_with(".ogg") || name.ends_with(".opus")))
+                    continue;
+                auto path = std::string(directory) + "/" + std::string(name);
+                struct stat info{};
+                if (stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+                    tracks.push_back(std::move(path));
+                    if (tracks.size() == 32)
+                        break;
+                }
+            }
+            closedir(opened);
+            if (!tracks.empty())
+                break;
+        }
+        std::sort(tracks.begin(), tracks.end());
+        return tracks;
+    }
+
+    void RequestLauncherIo(LauncherIo request) {
+        if (launcher_io_task_ == nullptr || (launcher_io_pending_ & request) != 0)
+            return;
+        launcher_io_pending_ |= request;
+        xTaskNotify(launcher_io_task_, request, eSetBits);
+    }
+
+    void RunLauncherIo() {
+        auto& app = Application::GetInstance();
+        for (;;) {
+            uint32_t requests = 0;
+            xTaskNotifyWait(0, UINT32_MAX, &requests, portMAX_DELAY);
+            if ((requests & kListTracks) != 0) {
+                app.Schedule([this, tracks = ListLauncherTracks()]() mutable {
+                    launcher_tracks_ = std::move(tracks);
+                    launcher_track_ = 0;
+                    launcher_io_pending_ &= ~kListTracks;
+                });
+            }
+            if ((requests & kReadSpace) != 0) {
+                uint64_t total = 0;
+                uint64_t free = 0;
+                const bool ok = storage_ && storage_->ready() &&
+                                esp_vfs_fat_info("/sdcard", &total, &free) == ESP_OK;
+                app.Schedule([this, ok, total, free]() {
+                    launcher_space_ok_ = ok;
+                    launcher_space_total_ = total;
+                    launcher_space_free_ = free;
+                    launcher_io_pending_ &= ~kReadSpace;
+                });
+            }
+            if ((requests & kReadMotion) != 0) {
+                HiYaKaImuSample sample{};
+                const bool ok = qmi8658a_ && !imu_monitoring_.load() &&
+                                qmi8658a_->ReadSample(&sample, 25) == ESP_OK;
+                app.Schedule([this, ok, sample]() {
+                    launcher_motion_ok_ = ok;
+                    launcher_motion_ = sample;
+                    launcher_io_pending_ &= ~kReadMotion;
+                });
+            }
+        }
+    }
+
+    void OpenLauncherPage(LauncherPage page) {
+        const auto previous = launcher_.page();
+        {
+            DisplayLockGuard lock(display_.get());
+            if (!lock)
+                return;
+            launcher_.Show(page);
+        }
+        launcher_selection_ = 0;
+        launcher_detail_ = -1;
+        launcher_space_requested_ = false;
+        launcher_motion_ok_ = false;
+        if (page == LauncherPage::Music) {
+            launcher_music_from_storage_ = previous == LauncherPage::Storage;
+            if (!player_.active()) {
+                launcher_tracks_.clear();
+                launcher_track_ = 0;
+                RequestLauncherIo(kListTracks);
+            }
+        }
+        if (page == LauncherPage::Nfc) {
+            launcher_nfc_result_ = BeginNfcScan() ? "" : "NFC 暂不可用";
+        }
+    }
+
+    void RefreshLauncher() {
+        using Page = LauncherPage;
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if ((state == kDeviceStateConnecting || state == kDeviceStateListening ||
+             state == kDeviceStateSpeaking) &&
+            launcher_.page() != Page::Voice) {
+            if (launcher_.page() == Page::Nfc)
+                CancelNfcScan();
+            if (player_.active())
+                player_.Stop();
+            OpenLauncherPage(Page::Voice);
+        }
+        const auto page = launcher_.page();
+        const bool online = WifiManager::GetInstance().IsConnected();
+        const bool card = storage_ && storage_->ready();
+        int battery = -1;
+        bool charging = false;
+        bool discharging = false;
+        GetBatteryLevel(battery, charging, discharging);
+        if (page == Page::Motion && qmi8658a_ && !imu_monitoring_.load())
+            RequestLauncherIo(kReadMotion);
+        if (page == Page::Storage && launcher_detail_ == 2 && card && !launcher_space_requested_) {
+            launcher_space_requested_ = true;
+            launcher_space_ok_ = false;
+            RequestLauncherIo(kReadSpace);
+        }
+
+        DisplayLockGuard lock(display_.get());
+        if (!lock)
+            return;
+        if (state != kDeviceStateWifiConfiguring)
+            launcher_provisioning_visible_ = false;
+        launcher_.SetHidden(launcher_provisioning_visible_ || page == Page::Voice ||
+                            state == kDeviceStateUpgrading || state == kDeviceStateFatalError);
+        if (page == Page::Voice)
+            return;
+        launcher_.ShowStatus(online, card, battery);
+        constexpr const char* kBack = "B 返回";
+        constexpr const char* kDetail = "A 详情    B 返回";
+        switch (page) {
+            case Page::Home:
+                break;
+            case Page::Voice:
+                break;
+            case Page::Music: {
+                if (card && (launcher_io_pending_ & kListTracks) != 0) {
+                    launcher_.ShowDetail("正在读取曲目", "", kBack);
+                    break;
+                }
+                if (!card || launcher_tracks_.empty()) {
+                    launcher_.ShowDetail(card ? "没有可播放的曲目" : "TF 卡未挂载",
+                                         card ? "将 Ogg Opus 文件放入 music" : "", kBack);
+                    break;
+                }
+                const auto player_state = player_.state();
+                const auto& path = launcher_tracks_[launcher_track_];
+                const auto file = path.substr(path.find_last_of('/') + 1);
+                const bool playing = player_state == HiYaKaTfPlayer::State::Playing;
+                char percent[32];
+                std::snprintf(percent, sizeof(percent), "文件读取 %d%%", player_.progress());
+                launcher_.ShowDetail(
+                    file,
+                    player_state == HiYaKaTfPlayer::State::Failed ? "无法播放该文件" : percent,
+                    playing ? "左右切歌   A 暂停   B 返回" : "左右切歌   A 播放   B 返回",
+                    player_.progress());
+                break;
+            }
+            case Page::Storage:
+                if (!card)
+                    launcher_.ShowDetail("TF 卡未挂载", "请检查卡是否插入", kBack);
+                else if (launcher_detail_ == 1) {
+                    launcher_.ShowDetail(lab_record_active_ ? "正在录音" : "录音",
+                                         "录音保存在 TF 卡", "A 启停录音    B 返回");
+                } else if (launcher_detail_ == 2) {
+                    char capacity[64];
+                    std::snprintf(
+                        capacity, sizeof(capacity), "%llu / %llu MiB 可用",
+                        static_cast<unsigned long long>(launcher_space_free_ / (1024 * 1024)),
+                        static_cast<unsigned long long>(launcher_space_total_ / (1024 * 1024)));
+                    const char* value = (launcher_io_pending_ & kReadSpace) != 0
+                                            ? "正在读取"
+                                            : (launcher_space_ok_ ? capacity : "读取失败");
+                    launcher_.ShowDetail("容量", value, kBack);
+                } else
+                    launcher_.ShowList({"音乐", "录音", "容量"}, launcher_selection_,
+                                       "A 打开    B 返回");
+                break;
+            case Page::Motion:
+                if (launcher_motion_ok_ && !imu_monitoring_.load())
+                    launcher_.ShowMotion(launcher_gyro_ ? launcher_motion_.angular_rate_dps
+                                                        : launcher_motion_.acceleration_g,
+                                         launcher_gyro_);
+                else
+                    launcher_.ShowDetail("姿态数据暂不可用", "", "A 切换读数    B 返回");
+                break;
+            case Page::Nfc:
+                if (nfc_scan_running_)
+                    launcher_.ShowDetail("请靠近标签", "等待寻卡", "A 停止    B 返回");
+                else
+                    launcher_.ShowDetail(
+                        launcher_nfc_result_.empty() ? "寻卡已停止" : launcher_nfc_result_, "",
+                        "A 扫描    B 返回");
+                break;
+            case Page::Device:
+                if (launcher_detail_ == 0)
+                    launcher_.ShowDetail("网络", online ? "已连接" : "未连接", "A 配网    B 返回");
+                else if (launcher_detail_ == 1) {
+                    char value[40];
+                    std::snprintf(value, sizeof(value), "电量估计 %d%%", battery);
+                    launcher_.ShowDetail("供电", battery >= 0 ? value : "电压读数暂不可用", kBack);
+                } else if (launcher_detail_ == 2)
+                    launcher_.ShowDetail("按键测试", launcher_last_key_, kBack);
+                else
+                    launcher_.ShowList({"网络", "供电", "按键测试"}, launcher_selection_, kDetail);
+                break;
+        }
+    }
+
+    void HandleLauncherKey(hi_yaka::PhysicalKey key) {
+        using K = hi_yaka::PhysicalKey;
+        using Page = LauncherPage;
+        launcher_last_key_ = PhysicalKeyName(key);
+        auto& app = Application::GetInstance();
+        if (launcher_provisioning_visible_ && key == K::kBack) {
+            launcher_provisioning_visible_ = false;
+            return;
+        }
+        const auto page = launcher_.page();
+        if (key == K::kBack) {
+            if (page == Page::Voice)
+                app.CloseLauncherVoiceSession();
+            if (page == Page::Music) {
+                player_.Stop();
+                if (launcher_music_from_storage_) {
+                    OpenLauncherPage(Page::Storage);
+                    return;
+                }
+            }
+            if (page == Page::Nfc)
+                CancelNfcScan();
+            if (page == Page::Storage || page == Page::Device) {
+                if (launcher_detail_ == 1 && page == Page::Storage && lab_record_active_)
+                    ToggleLabRecording();
+                if (launcher_detail_ >= 0) {
+                    launcher_detail_ = -1;
+                    launcher_space_requested_ = false;
+                    return;
+                }
+            }
+            OpenLauncherPage(Page::Home);
+            return;
+        }
+        if (page == Page::Home) {
+            if (key == K::kConfirm)
+                OpenLauncherPage(launcher_.SelectedPage());
+            else {
+                DisplayLockGuard lock(display_.get());
+                if (lock)
+                    launcher_.MoveFocus(key);
+            }
+            return;
+        }
+        if ((page == Page::Storage || page == Page::Device) && launcher_detail_ < 0) {
+            if (key == K::kUp && launcher_selection_ > 0)
+                --launcher_selection_;
+            if (key == K::kDown && launcher_selection_ < 2)
+                ++launcher_selection_;
+        }
+        if (page == Page::Music && !launcher_tracks_.empty() &&
+            (key == K::kLeft || key == K::kRight)) {
+            const auto count = launcher_tracks_.size();
+            player_.Stop();
+            launcher_track_ = (launcher_track_ + (key == K::kRight ? 1 : count - 1)) % count;
+        }
+        if (key != K::kConfirm)
+            return;
+        if (page == Page::Voice) {
+            if (app.GetDeviceState() == kDeviceStateListening)
+                app.StopListening();
+            else if (app.GetDeviceState() == kDeviceStateSpeaking)
+                app.AbortSpeaking(kAbortReasonNone);
+            else if (app.GetDeviceState() == kDeviceStateIdle && !player_.active())
+                app.StartListening();
+        } else if (page == Page::Music) {
+            if (player_.active())
+                player_.TogglePause();
+            else if (!launcher_tracks_.empty()) {
+                const auto state = app.GetDeviceState();
+                if (state == kDeviceStateIdle || state == kDeviceStateActivating ||
+                    state == kDeviceStateWifiConfiguring) {
+                    player_.Start(launcher_tracks_[launcher_track_]);
+                }
+            }
+        } else if (page == Page::Storage && storage_ && storage_->ready()) {
+            if (launcher_detail_ == 1)
+                ToggleLabRecording();
+            else if (launcher_detail_ < 0 && launcher_selection_ == 0)
+                OpenLauncherPage(Page::Music);
+            else if (launcher_detail_ < 0)
+                launcher_detail_ = launcher_selection_;
+        } else if (page == Page::Motion) {
+            launcher_gyro_ = !launcher_gyro_;
+        } else if (page == Page::Nfc) {
+            if (nfc_scan_running_)
+                CancelNfcScan();
+            else
+                launcher_nfc_result_ = BeginNfcScan() ? "" : "NFC 暂不可用";
+        } else if (page == Page::Device) {
+            if (launcher_detail_ < 0)
+                launcher_detail_ = launcher_selection_;
+            else if (launcher_detail_ == 0) {
+                launcher_provisioning_visible_ = true;
+                EnterWifiConfigMode();
+            }
+        }
+    }
+#endif
 private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     std::unique_ptr<HiYaKaPca9557> pca9557_;
@@ -255,6 +751,388 @@ private:
     std::atomic<bool> lab_record_active_{false};
     std::atomic<bool> lab_record_stop_requested_{false};
     uint32_t lab_record_sequence_ = 0;
+    uint32_t lab_record_probe_id_ = 0;
+    bool lab_record_meter_only_ = false;
+    std::atomic<uint32_t> lab_last_probe_id_{0};
+
+    static void FormatMicProbePath(char (&path)[72], uint32_t id) {
+        std::snprintf(path, sizeof(path), "/sdcard/diagnostics/mic-probe-%08" PRIx32 ".wav", id);
+    }
+#endif
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+    static constexpr int kImuProbeTileSize = 48;
+    static constexpr int64_t kImuSampleWindowUs = 5000000;
+    esp_lcd_panel_handle_t imu_probe_panel_ = nullptr;  // Owned by display_.
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+    esp_lcd_panel_io_handle_t imu_probe_io_ = nullptr;  // Owned by display_.
+#endif
+    std::atomic<bool> speaker_probe_running_{false};
+    std::atomic<bool> imu_lcd_probe_running_{false};
+    bool pa_gpio_ready_ = false;
+
+    bool RunImuLcdWindow(unsigned sequence, bool refresh, uint16_t* pixels) {
+        DisplayLockGuard display_lock(display_.get());
+        if (!display_lock || !SetImuMonitoring(true)) {
+            ESP_LOGW(TAG, "BRINGUP IMU/LCD window=%u unavailable", sequence);
+            return false;
+        }
+
+        constexpr int kX = (YAKA_LCD_VIEW_WIDTH - kImuProbeTileSize) / 2;
+        constexpr int kY = (YAKA_LCD_VIEW_HEIGHT - kImuProbeTileSize) / 2;
+        const uint32_t pca_start = PcaTransactionSequence();
+        const int64_t started = esp_timer_get_time();
+        const int64_t deadline = started + kImuSampleWindowUs + 1500000;
+        unsigned frames = 0;
+        int64_t max_draw_us = 0;
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+        HiYaKaLcdTransferProfile slowest_draw{};
+#endif
+        esp_err_t result = ESP_OK;
+        while (imu_task_running_.load() && esp_timer_get_time() < deadline) {
+            if (refresh && result == ESP_OK) {
+                const uint16_t color = frames % 2 == 0 ? 0xF800 : 0x07E0;
+                std::fill_n(pixels, kImuProbeTileSize * kImuProbeTileSize,
+                            __builtin_bswap16(color));
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+                hi_yaka_start_lcd_transfer_profile(imu_probe_io_);
+#endif
+                const int64_t begin = esp_timer_get_time();
+                result = esp_lcd_panel_draw_bitmap(imu_probe_panel_, kX, kY, kX + kImuProbeTileSize,
+                                                   kY + kImuProbeTileSize, pixels);
+                const int64_t duration = esp_timer_get_time() - begin;
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+                const auto profile = hi_yaka_end_lcd_transfer_profile(imu_probe_io_);
+                if (duration > max_draw_us) {
+                    slowest_draw = profile;
+                }
+#endif
+                max_draw_us = std::max(max_draw_us, duration);
+                if (result == ESP_OK)
+                    ++frames;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (refresh)
+            lv_obj_invalidate(lv_screen_active());
+        const bool imu_done = !imu_task_running_.load();
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+        if (refresh && max_draw_us != 0) {
+            ESP_LOGI(TAG,
+                     "BRINGUP LCD slowest: window=%u draw_us=%" PRId64 " control_us=%" PRId64
+                     " max_control_us=%" PRId64 " encode_us=%" PRId64 " cmd_dma_us=%" PRId64
+                     " pixel_dma_us=%" PRId64 " control_calls=%u",
+                     sequence, max_draw_us, slowest_draw.control_us, slowest_draw.max_control_us,
+                     slowest_draw.encode_us, slowest_draw.command_dma_us, slowest_draw.pixel_dma_us,
+                     slowest_draw.control_calls);
+        }
+#endif
+        ESP_LOGI(TAG,
+                 "BRINGUP IMU/LCD window=%u mode=%s frames=%u max_draw_us=%lld elapsed_us=%lld "
+                 "pca_seq=%" PRIu32 "->%" PRIu32 " draw=%s imu_done=%d",
+                 sequence, refresh ? "refresh" : "idle", frames,
+                 static_cast<long long>(max_draw_us),
+                 static_cast<long long>(esp_timer_get_time() - started), pca_start,
+                 PcaTransactionSequence(), esp_err_to_name(result), imu_done);
+        return imu_done && result == ESP_OK;
+    }
+
+    void RunImuLcdAb() {
+        if (!display_ || !imu_probe_panel_ || !display_->IsSetupUICalled() ||
+            imu_task_running_.load()) {
+            ESP_LOGW(TAG, "BRINGUP IMU/LCD A/B unavailable");
+            return;
+        }
+        std::unique_ptr<uint16_t[]> pixels(new (std::nothrow)
+                                               uint16_t[kImuProbeTileSize * kImuProbeTileSize]);
+        if (!pixels) {
+            ESP_LOGW(TAG, "BRINGUP IMU/LCD A/B buffer unavailable");
+            return;
+        }
+
+        constexpr unsigned kWindowCount = 6;
+        unsigned completed = 0;
+        for (unsigned index = 0; index < kWindowCount; ++index) {
+            if (!RunImuLcdWindow(index + 1, index % 2 != 0, pixels.get()))
+                break;
+            ++completed;
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        ESP_LOGI(TAG, "BRINGUP IMU/LCD A/B complete: windows=%u/%u", completed, kWindowCount);
+    }
+
+    void RunTfWavProbe(std::optional<uint32_t> saved_id = {}) {
+        if (!storage_ || !storage_->ready()) {
+            ESP_LOGW(TAG, "BRINGUP TF/WAV unavailable: card not mounted");
+            return;
+        }
+
+        constexpr std::size_t kSamplesPerBlock = 640;
+        constexpr std::size_t kBlocks = 50;
+        using SampleBlock = std::array<int16_t, kSamplesPerBlock>;
+        std::unique_ptr<SampleBlock[]> blocks(new (std::nothrow) SampleBlock[2]);
+        if (!blocks) {
+            ESP_LOGW(TAG, "BRINGUP TF/WAV unavailable: no buffer");
+            return;
+        }
+        SampleBlock& expected = blocks[0];
+        SampleBlock& readback = blocks[1];
+        const auto fill_samples = [&expected](std::size_t block) {
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                const auto sample_index = block * expected.size() + index;
+                expected[index] =
+                    static_cast<int16_t>(static_cast<int>((sample_index * 97U) & 0x7FFFU) - 16384);
+            }
+        };
+
+        char path[64];
+        std::snprintf(path, sizeof(path), "/sdcard/diagnostics/tf-probe-%08" PRIx32 ".wav",
+                      saved_id ? *saved_id : esp_random());
+        int64_t write_us = 0;
+        if (!saved_id) {
+            HiYaKaWavWriter writer;
+            const int64_t write_started = esp_timer_get_time();
+            if (!writer.Open(path, 16000, 2, true)) {
+                ESP_LOGW(TAG, "BRINGUP TF/WAV create failed: %s", path);
+                return;
+            }
+            std::size_t written = 0;
+            for (; written < kBlocks; ++written) {
+                fill_samples(written);
+                if (!writer.Append(expected.data(), expected.size()))
+                    break;
+            }
+            const bool closed = writer.Close();
+            write_us = esp_timer_get_time() - write_started;
+            if (!closed || written != kBlocks) {
+                ESP_LOGW(TAG, "BRINGUP TF/WAV write failed: blocks=%u closed=%d path=%s",
+                         static_cast<unsigned>(written), closed, path);
+                return;
+            }
+        }
+
+        // Independent oracle for a one-second, 16 kHz, stereo PCM16 file.
+        constexpr std::array<uint8_t, 44> kHeader = {{
+            'R',
+            'I',
+            'F',
+            'F',
+            0x24,
+            0xFA,
+            0,
+            0,
+            'W',
+            'A',
+            'V',
+            'E',
+            'f',
+            'm',
+            't',
+            ' ',
+            16,
+            0,
+            0,
+            0,
+            1,
+            0,
+            2,
+            0,
+            0x80,
+            0x3E,
+            0,
+            0,
+            0,
+            0xFA,
+            0,
+            0,
+            4,
+            0,
+            16,
+            0,
+            'd',
+            'a',
+            't',
+            'a',
+            0,
+            0xFA,
+            0,
+            0,
+        }};
+        const int64_t read_started = esp_timer_get_time();
+        FILE* reopened = std::fopen(path, "rb");
+        if (!reopened) {
+            ESP_LOGW(TAG, "BRINGUP TF/WAV reopen failed: %s", path);
+            return;
+        }
+        std::array<uint8_t, kHeader.size()> header;
+        const bool header_ok =
+            std::fread(header.data(), 1, header.size(), reopened) == header.size() &&
+            header == kHeader;
+        std::size_t verified = 0;
+        for (; header_ok && verified < kBlocks; ++verified) {
+            fill_samples(verified);
+            if (std::fread(readback.data(), sizeof(int16_t), readback.size(), reopened) !=
+                    readback.size() ||
+                readback != expected) {
+                break;
+            }
+        }
+        const bool exact_end = std::fgetc(reopened) == EOF && !std::ferror(reopened);
+        const bool read_closed = std::fclose(reopened) == 0;
+        const bool passed = header_ok && verified == kBlocks && exact_end && read_closed;
+        ESP_LOGI(TAG,
+                 "BRINGUP TF/WAV verify: result=%s header=%d pcm_bytes=%u exact_end=%d "
+                 "write_us=%lld read_us=%lld source=%s path=%s",
+                 passed ? "ok" : "failed", header_ok,
+                 static_cast<unsigned>(verified * kSamplesPerBlock * sizeof(int16_t)), exact_end,
+                 static_cast<long long>(write_us),
+                 static_cast<long long>(esp_timer_get_time() - read_started),
+                 saved_id ? "existing" : "fresh", path);
+    }
+
+    void ExportLabMicWav() {
+        const uint32_t id = lab_last_probe_id_.load();
+        if (id == 0) {
+            ESP_LOGW(TAG, "BRINGUP MIC WAV unavailable");
+            return;
+        }
+        char path[72];
+        FormatMicProbePath(path, id);
+        FILE* opened = std::fopen(path, "rb");
+        if (!opened) {
+            ESP_LOGW(TAG, "BRINGUP MIC WAV reopen failed: %s", path);
+            return;
+        }
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(opened, std::fclose);
+        constexpr long kMaxWavBytes = 256044;  // Four seconds of 16 kHz stereo PCM16.
+        const long length = std::fseek(file.get(), 0, SEEK_END) == 0 ? std::ftell(file.get()) : -1;
+        if (length <= 44 || length > kMaxWavBytes || std::fseek(file.get(), 0, SEEK_SET) != 0) {
+            ESP_LOGW(TAG, "BRINGUP MIC WAV invalid length: %ld", length);
+            return;
+        }
+
+        ESP_LOGI(TAG, "BRINGUP MIC WAV BEGIN id=%08" PRIx32 " bytes=%ld", id, length);
+        std::array<uint8_t, 384> raw;
+        std::array<unsigned char, 513> encoded;
+        uint32_t crc = 0;
+        long offset = 0;
+        while (offset < length) {
+            const auto count =
+                static_cast<std::size_t>(std::min(static_cast<long>(raw.size()), length - offset));
+            std::size_t produced = 0;
+            if (std::fread(raw.data(), 1, count, file.get()) != count ||
+                mbedtls_base64_encode(encoded.data(), encoded.size(), &produced, raw.data(),
+                                      count) != 0) {
+                ESP_LOGW(TAG, "BRINGUP MIC WAV stream failed at offset=%ld", offset);
+                return;
+            }
+            crc = esp_crc32_le(crc, raw.data(), count);
+            ESP_LOGI(TAG, "BRINGUP MIC WAV DATA offset=%ld %.*s", offset,
+                     static_cast<int>(produced), reinterpret_cast<const char*>(encoded.data()));
+            offset += static_cast<long>(count);
+        }
+        ESP_LOGI(TAG, "BRINGUP MIC WAV END id=%08" PRIx32 " bytes=%ld crc32=%08" PRIx32, id, length,
+                 crc);
+    }
+
+    void StartImuLcdProbe() {
+        if (imu_lcd_probe_running_.exchange(true)) {
+            ESP_LOGW(TAG, "BRINGUP IMU/LCD A/B already running");
+            return;
+        }
+        const BaseType_t created = xTaskCreate(
+            [](void* context) {
+                auto* self = static_cast<HiYaKaBoard*>(context);
+                self->RunImuLcdAb();
+                self->imu_lcd_probe_running_.store(false);
+                vTaskDelete(nullptr);
+            },
+            "hi_yaka_imu_lcd", 4096, this, 2, nullptr);
+        if (created != pdPASS) {
+            imu_lcd_probe_running_.store(false);
+            ESP_LOGE(TAG, "BRINGUP IMU/LCD A/B task creation failed");
+        }
+    }
+
+    void StartImuConsole() {
+        const BaseType_t created = xTaskCreate(
+            [](void* context) {
+                auto* self = static_cast<HiYaKaBoard*>(context);
+                std::array<char, 16> command{};
+                size_t length = 0;
+                ESP_LOGI(TAG, "BRINGUP UART imu-sample ready");
+                ESP_LOGI(TAG, "BRINGUP UART imu-lcd-ab ready");
+                ESP_LOGI(TAG,
+                         "BRINGUP UART tf-wav ready; tf-read accepts an eight-digit fixture ID");
+                ESP_LOGI(TAG, "BRINGUP UART nfc-scan nfc-stop mic-probe mic-wav ready");
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                ESP_LOGI(TAG, "BRINGUP UART mic-level ready");
+#endif
+                // The default UART console VFS reads its FIFO without blocking.
+                for (;;) {
+                    char input[32];
+                    const ssize_t bytes = read(STDIN_FILENO, input, sizeof(input));
+                    for (ssize_t i = 0; i < bytes; ++i) {
+                        const char value = input[i];
+                        if (value == '\r' || value == '\n') {
+                            if (length <= command.size()) {
+                                const std::string_view request(command.data(), length);
+                                if (request == "imu-sample") {
+                                    const bool started = !self->imu_lcd_probe_running_.load() &&
+                                                         self->SetImuMonitoring(true);
+                                    ESP_LOGI(TAG, "BRINGUP UART imu-sample result=%s",
+                                             started ? "started" : "busy-or-unavailable");
+                                } else if (request == "imu-lcd-ab") {
+                                    self->StartImuLcdProbe();
+                                } else if (request == "tf-wav") {
+                                    self->RunTfWavProbe();
+                                } else if (request.starts_with("tf-read ") &&
+                                           request.size() == 16) {
+                                    uint32_t id = 0;
+                                    const char* const end = request.data() + request.size();
+                                    const auto parsed =
+                                        std::from_chars(request.data() + 8, end, id, 16);
+                                    if (parsed.ec == std::errc{} && parsed.ptr == end) {
+                                        self->RunTfWavProbe(id);
+                                    } else {
+                                        ESP_LOGW(TAG, "BRINGUP TF/WAV invalid fixture ID");
+                                    }
+                                } else if (request == "nfc-scan") {
+                                    ESP_LOGI(TAG, "BRINGUP UART nfc-scan started=%d",
+                                             self->BeginNfcScan());
+                                } else if (request == "nfc-stop") {
+                                    self->CancelNfcScan();
+                                    ESP_LOGI(TAG, "BRINGUP UART nfc-stop requested");
+                                } else if (request == "mic-probe") {
+                                    Application::GetInstance().Schedule(
+                                        [self]() { self->ToggleLabRecording(true); });
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                                } else if (request == "mic-level") {
+                                    Application::GetInstance().Schedule(
+                                        [self]() { self->ToggleLabRecording(true, true); });
+#endif
+                                } else if (request == "mic-wav") {
+                                    self->ExportLabMicWav();
+                                }
+                            }
+                            length = 0;
+                        } else if (length <= command.size()) {
+                            if (length < command.size())
+                                command[length] = value;
+                            ++length;
+                        }
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                }
+            },
+            "hi_yaka_console", 4096, this, 2, nullptr);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "BRINGUP UART imu-sample task creation failed");
+        }
+    }
+
+    uint32_t PcaTransactionSequence() const {
+        return pca9557_ != nullptr ? pca9557_->transaction_sequence() : 0;
+    }
 #endif
 
     void ForcePaDisabled() {
@@ -264,9 +1142,13 @@ private:
         config.pull_up_en = GPIO_PULLUP_DISABLE;
         config.pull_down_en = GPIO_PULLDOWN_ENABLE;
         config.intr_type = GPIO_INTR_DISABLE;
-        const esp_err_t result = gpio_config(&config);
+        esp_err_t result = gpio_config(&config);
+        if (result == ESP_OK)
+            result = gpio_set_level(YAKA_AUDIO_PA_ENABLE_GPIO, 0);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        pa_gpio_ready_ = result == ESP_OK;
+#endif
         if (result == ESP_OK) {
-            gpio_set_level(YAKA_AUDIO_PA_ENABLE_GPIO, 0);
             ESP_LOGI(TAG, "PA safety interlock active: GPIO%d forced low",
                      static_cast<int>(YAKA_AUDIO_PA_ENABLE_GPIO));
         } else {
@@ -351,7 +1233,12 @@ private:
 #if CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
         ESP_LOGI(TAG, "LCD transport: slow GPIO diagnostic");
 #else
-        ESP_LOGI(TAG, "LCD transport: PARLIO");
+        ESP_LOGI(TAG, "LCD transport: PARLIO clock_hz=%d", YAKA_LCD_PIXEL_CLOCK_HZ);
+#endif
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        ESP_LOGI(TAG, "first-article LCD: MOSI=%d SCLK=%d view=%dx%d gap_y=%d", YAKA_LCD_MOSI_GPIO,
+                 YAKA_LCD_SCLK_GPIO, YAKA_LCD_VIEW_WIDTH, YAKA_LCD_VIEW_HEIGHT,
+                 YAKA_LCD_VIEW_GAP_Y);
 #endif
 
         esp_lcd_panel_io_handle_t panel_io = nullptr;
@@ -361,6 +1248,30 @@ private:
             ESP_LOGE(TAG, "LCD expander IO initialization failed: %s", esp_err_to_name(result));
             return;
         }
+
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+        // Compare the outputs while the panel is held in reset by the expander.
+        const auto audit_clock = [](esp_lcd_panel_io_handle_t io, const char* mode) {
+            ESP_LOGI(TAG, "LCD idle clock audit: %s", mode);
+            LogPadEdges("LCD", "before NOP", YAKA_LCD_SCLK_GPIO, 200);
+            const esp_err_t nop = esp_lcd_panel_io_tx_param(io, 0x00, nullptr, 0);
+            ESP_LOGI(TAG, "LCD idle clock audit NOP: %s", esp_err_to_name(nop));
+            LogPadEdges("LCD", "after NOP", YAKA_LCD_SCLK_GPIO, 200);
+        };
+        audit_clock(panel_io, "native clock out");
+        result = esp_lcd_panel_io_del(panel_io);
+        if (result == ESP_OK) {
+            result = hi_yaka_new_expander_lcd_io(pca9557_.get(), YAKA_LCD_PIXEL_CLOCK_HZ, &panel_io,
+                                                 true);
+        }
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "LCD PARLIO data-clock initialization failed: %s",
+                     esp_err_to_name(result));
+            return;
+        }
+        audit_clock(panel_io, "data-line clock");
+        ESP_LOGI(TAG, "LCD transport: PARLIO data-line clock_hz=%d", YAKA_LCD_PIXEL_CLOCK_HZ);
+#endif
 
         // Hold reset low, then release it. Safe initialization already placed it low.
         result = pca9557_->SetOutputBit(YAKA_PCA9557_LCD_RST_BIT, false);
@@ -380,6 +1291,16 @@ private:
         panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
         panel_config.bits_per_pixel = 16;
         esp_lcd_panel_handle_t panel = nullptr;
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        // Rotate the revised module 180 degrees in landscape so the buttons
+        // sit below the text. Use the same transform for LVGL and the probe.
+        constexpr bool kMirrorX = false;
+        constexpr bool kMirrorY = true;
+#else
+        constexpr bool kMirrorX = true;
+        constexpr bool kMirrorY = false;
+#endif
+        constexpr bool kSwapXY = true;
         result = esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel);
         if (result == ESP_OK) {
             result = esp_lcd_panel_reset(panel);
@@ -388,15 +1309,19 @@ private:
             result = esp_lcd_panel_init(panel);
         }
         if (result == ESP_OK) {
-            result = esp_lcd_panel_swap_xy(panel, true);
+            result = esp_lcd_panel_swap_xy(panel, kSwapXY);
         }
         if (result == ESP_OK) {
-            result = esp_lcd_panel_mirror(panel, true, false);
+            result = esp_lcd_panel_mirror(panel, kMirrorX, kMirrorY);
         }
         if (result == ESP_OK) {
             result = esp_lcd_panel_set_gap(
                 panel, YAKA_LCD_VIEW_GAP_X, YAKA_LCD_VIEW_GAP_Y);
         }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        if (result == ESP_OK)
+            result = esp_lcd_panel_invert_color(panel, true);
+#endif
         if (result == ESP_OK) {
             // esp_lcd_panel_init() leaves ST7789 display output disabled.
             // Enable it before the visual color probe; otherwise successful
@@ -412,43 +1337,105 @@ private:
             return;
         }
 
-#if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+        // The product launcher is the first LVGL screen in this build.
+#elif CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
         // Show unmistakable colors before LVGL can replace the panel contents.
         // The panel has no readback path, so API success is only transport evidence.
         constexpr size_t kRowsPerTransfer = 20;
-        constexpr std::array<uint16_t, 5> kTestColors = {
-            0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000};
-        constexpr std::array<const char*, 5> kColorNames = {
-            "red", "green", "blue", "white", "black"};
+        constexpr std::array<uint16_t, 6> kTestColors = {0xF800, 0x07E0, 0x001F,
+                                                         0xFFFF, 0x0000, 0x0000};
+        constexpr std::array<const char*, 6> kColorNames = {"red",   "green", "blue",
+                                                            "white", "black", "border"};
         auto* test_pixels = static_cast<uint16_t*>(heap_caps_malloc(
             YAKA_LCD_VIEW_WIDTH * kRowsPerTransfer * sizeof(uint16_t),
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (test_pixels != nullptr) {
-            const esp_err_t light_result =
-                pca9557_->SetOutputBit(YAKA_PCA9557_LCD_BL_BIT, true);
-            ESP_LOGI(TAG, "LCD color test backlight=%s",
-                     esp_err_to_name(light_result));
             for (size_t color_index = 0; color_index < kTestColors.size();
                  ++color_index) {
                 std::fill_n(test_pixels, YAKA_LCD_VIEW_WIDTH * kRowsPerTransfer,
-                            kTestColors[color_index]);
+                            __builtin_bswap16(kTestColors[color_index]));
                 esp_err_t draw_result = ESP_OK;
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                const int64_t frame_start = esp_timer_get_time();
+                int64_t transfer_us = 0;
+                unsigned rows_drawn = 0;
+#endif
                 for (int y = 0; y < YAKA_LCD_VIEW_HEIGHT;
                      y += static_cast<int>(kRowsPerTransfer)) {
-                    draw_result = esp_lcd_panel_draw_bitmap(
-                        panel, 0, y, YAKA_LCD_VIEW_WIDTH,
-                        std::min(y + static_cast<int>(kRowsPerTransfer),
-                                 YAKA_LCD_VIEW_HEIGHT),
-                        test_pixels);
+                    const int end =
+                        std::min(y + static_cast<int>(kRowsPerTransfer), YAKA_LCD_VIEW_HEIGHT);
+                    if (color_index == kTestColors.size() - 1) {
+                        for (int row = y; row < end; ++row) {
+                            auto* pixels = test_pixels + (row - y) * YAKA_LCD_VIEW_WIDTH;
+                            const bool edge = row < 2 || row >= YAKA_LCD_VIEW_HEIGHT - 2;
+                            std::fill_n(pixels, YAKA_LCD_VIEW_WIDTH, edge ? 0xffff : 0);
+                            std::fill_n(pixels, 2, 0xffff);
+                            std::fill_n(pixels + YAKA_LCD_VIEW_WIDTH - 2, 2, 0xffff);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                            if (row >= YAKA_LCD_VIEW_HEIGHT - 14 &&
+                                row < YAKA_LCD_VIEW_HEIGHT - 6) {
+                                std::fill_n(pixels + 8, 24, 0xffff);
+                            }
+#endif
+                        }
+                    }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                    const int64_t draw_start = esp_timer_get_time();
+#endif
+                    draw_result = esp_lcd_panel_draw_bitmap(panel, 0, y, YAKA_LCD_VIEW_WIDTH, end,
+                                                            test_pixels);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                    transfer_us += esp_timer_get_time() - draw_start;
+#endif
                     if (draw_result != ESP_OK) {
                         break;
                     }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                    rows_drawn += end - y;
+#endif
+                    vTaskDelay(1);
                 }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                ESP_LOGI(TAG,
+                         "LCD benchmark frame: color=%s rows=%u payload_bytes=%u draw_us=%lld "
+                         "wall_us=%lld result=%s",
+                         kColorNames[color_index], rows_drawn,
+                         static_cast<unsigned>(rows_drawn * YAKA_LCD_VIEW_WIDTH * sizeof(uint16_t)),
+                         static_cast<long long>(transfer_us),
+                         static_cast<long long>(esp_timer_get_time() - frame_start),
+                         esp_err_to_name(draw_result));
+#endif
                 ESP_LOGI(TAG, "LCD color test %s: %s",
                          kColorNames[color_index],
                          esp_err_to_name(draw_result));
+                if (color_index == 0 && draw_result == ESP_OK) {
+                    ESP_LOGI(
+                        TAG, "LCD color test backlight=%s",
+                        esp_err_to_name(pca9557_->SetOutputBit(YAKA_PCA9557_LCD_BL_BIT, true)));
+                }
                 vTaskDelay(pdMS_TO_TICKS(1500));
             }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+            constexpr int kTileSize = 48;
+            constexpr int kTileX = (YAKA_LCD_VIEW_WIDTH - kTileSize) / 2;
+            constexpr int kTileY = (YAKA_LCD_VIEW_HEIGHT - kTileSize) / 2;
+            constexpr unsigned kTileDraws = 12;
+            static_assert(kTileSize * kTileSize <= YAKA_LCD_VIEW_WIDTH * kRowsPerTransfer);
+            for (unsigned i = 0; i < kTileDraws; ++i) {
+                const uint16_t color = kTestColors[i % 3];
+                std::fill_n(test_pixels, kTileSize * kTileSize, __builtin_bswap16(color));
+                const int64_t draw_start = esp_timer_get_time();
+                const esp_err_t draw_result = esp_lcd_panel_draw_bitmap(
+                    panel, kTileX, kTileY, kTileX + kTileSize, kTileY + kTileSize, test_pixels);
+                ESP_LOGI(TAG,
+                         "LCD benchmark tile: index=%u payload_bytes=%u draw_us=%lld result=%s",
+                         i + 1, static_cast<unsigned>(kTileSize * kTileSize * sizeof(uint16_t)),
+                         static_cast<long long>(esp_timer_get_time() - draw_start),
+                         esp_err_to_name(draw_result));
+                vTaskDelay(pdMS_TO_TICKS(150));
+            }
+#endif
             free(test_pixels);
         } else {
             ESP_LOGE(TAG, "LCD color test skipped: no internal buffer");
@@ -457,9 +1444,21 @@ private:
 
         // Landscape orientation and the centered RAM gap were visually checked
         // on one board; repeated cold starts and refresh stability remain open.
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+        // CS and D/C use I2C, so start the UI with one transaction per strip.
+        constexpr int kStartupClearRows = 20;
+#else
+        constexpr int kStartupClearRows = 1;
+#endif
         display_ = std::make_unique<SpiLcdDisplay>(
-            panel_io, panel, YAKA_LCD_VIEW_WIDTH, YAKA_LCD_VIEW_HEIGHT,
-            YAKA_LCD_OFFSET_X, YAKA_LCD_OFFSET_Y, true, false, true);
+            panel_io, panel, YAKA_LCD_VIEW_WIDTH, YAKA_LCD_VIEW_HEIGHT, YAKA_LCD_OFFSET_X,
+            YAKA_LCD_OFFSET_Y, kMirrorX, kMirrorY, kSwapXY, kStartupClearRows);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        imu_probe_panel_ = panel;
+#if !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+        imu_probe_io_ = panel_io;
+#endif
+#endif
         backlight_ = std::make_unique<ExpanderBacklight>(*pca9557_);
         backlight_->RestoreBrightness();
         uint8_t output = 0;
@@ -653,16 +1652,25 @@ private:
 #else
         audio_codec_ = std::make_unique<BoxAudioCodec>(
 #endif
-            i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            YAKA_AUDIO_MCLK_GPIO, YAKA_AUDIO_BCLK_GPIO, YAKA_AUDIO_WS_GPIO,
+            i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE, YAKA_AUDIO_MCLK_GPIO,
+            YAKA_AUDIO_BCLK_GPIO, YAKA_AUDIO_WS_GPIO,
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+            YAKA_AUDIO_DOUT_GPIO, YAKA_AUDIO_DIN_GPIO, GPIO_NUM_NC,
+#else
             YAKA_AUDIO_DOUT_GPIO, YAKA_AUDIO_DIN_GPIO, YAKA_AUDIO_PA_ENABLE_GPIO,
+#endif
             YAKA_ES8311_CODEC_ADDRESS, YAKA_ES7210_CODEC_ADDRESS,
 #if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
             // Capture both ES7210 slots in the lab image. A single selected
             // slot makes esp_codec_dev reconfigure the RX interface to mono,
             // which hides whether MIC2 appears in the other physical slot.
-            true, 24.0f, 1, 24.0f, YAKA_I2C_PORT,
-            ES7210_SEL_MIC1 | ES7210_SEL_MIC2, false, true, true);
+            true, 24.0f, 1, 24.0f, YAKA_I2C_PORT, ES7210_SEL_MIC1 | ES7210_SEL_MIC2,
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+            true,  // Keep digital output available. The launcher also assigns PA_EN.
+#else
+            false,
+#endif
+            true, true);
 #else
             true, 24.0f, 2, 0.0f, YAKA_I2C_PORT,
             ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3, false, false, true);
@@ -673,8 +1681,13 @@ private:
             ForcePaDisabled();
             return;
         }
-        ESP_LOGW(TAG,
-                 "audio codec/I2S candidate enabled; speaker PA is hard-disabled");
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+        ESP_LOGI(TAG, "audio codec ready; ES8311 controls PA_EN during output");
+#elif CONFIG_HI_YAKA_FIRST_ARTICLE
+        ESP_LOGI(TAG, "audio codec ready; speaker PA stays off until ACT_A long press");
+#else
+        ESP_LOGW(TAG, "audio codec/I2S candidate enabled; speaker PA is hard-disabled");
+#endif
 #if CONFIG_HI_YAKA_AUDIO_AB_DIAGNOSTICS || CONFIG_HI_YAKA_AUDIO_BASELINE_DIAGNOSTICS
         audio_codec_->EnableInput(true);
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -726,8 +1739,12 @@ private:
 #endif
 
 #if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
-    void ToggleLabRecording() {
+    void ToggleLabRecording(bool automatic = false, bool meter_only = false) {
         if (lab_record_active_.load()) {
+            if (automatic) {
+                ESP_LOGW(TAG, "BRINGUP MIC probe busy");
+                return;
+            }
             lab_record_stop_requested_.store(true);
             if (feedback_ != nullptr) {
                 feedback_->SetLabRecordingIndicator(false);
@@ -735,8 +1752,8 @@ private:
             ESP_LOGI(TAG, "BRINGUP ACT_B microphone stop requested");
             return;
         }
-        if (audio_codec_ == nullptr || storage_ == nullptr || !storage_->ready() ||
-            feedback_ == nullptr) {
+        if (audio_codec_ == nullptr || feedback_ == nullptr ||
+            (!meter_only && (storage_ == nullptr || !storage_->ready()))) {
             ESP_LOGE(TAG, "BRINGUP ACT_B microphone unavailable: codec=%d TF=%d light=%d",
                      audio_codec_ != nullptr, storage_ != nullptr && storage_->ready(),
                      feedback_ != nullptr);
@@ -745,19 +1762,46 @@ private:
 
         lab_record_stop_requested_.store(false);
         lab_record_active_.store(true);
-        ++lab_record_sequence_;
+        lab_record_probe_id_ = automatic && !meter_only ? (esp_random() | 1U) : 0;
+        lab_record_meter_only_ = meter_only;
+        if (!automatic)
+            ++lab_record_sequence_;
         const BaseType_t created = xTaskCreate(
             [](void* context) {
                 auto* self = static_cast<HiYaKaBoard*>(context);
+                const uint32_t probe_id = self->lab_record_probe_id_;
+                const bool meter_only = self->lab_record_meter_only_;
                 char path[72] = {};
-                std::snprintf(path, sizeof(path),
-                              "/sdcard/diagnostics/act-b-%03lu.wav",
-                              static_cast<unsigned long>(self->lab_record_sequence_));
+                if (probe_id != 0) {
+                    FormatMicProbePath(path, probe_id);
+                } else if (!meter_only) {
+                    std::snprintf(path, sizeof(path), "/sdcard/diagnostics/act-b-%03lu.wav",
+                                  static_cast<unsigned long>(self->lab_record_sequence_));
+                }
                 HiYaKaWavWriter writer;
                 const std::size_t channels = self->audio_codec_->input_channels();
                 uint64_t samples_written = 0;
                 int peak = 0;
-                if (writer.Open(path, self->audio_codec_->input_sample_rate(), channels)) {
+                std::array<int, 2> channel_peaks{};
+                std::array<uint64_t, 2> channel_squares{};
+                bool complete = false;
+                constexpr std::size_t kFramesPerChunk = 320;
+                constexpr uint32_t kMaximumSeconds = 180;
+                constexpr uint32_t kProbeSeconds = 4;
+                const uint32_t maximum_seconds =
+                    probe_id != 0 || meter_only ? kProbeSeconds : kMaximumSeconds;
+                const uint64_t sample_limit =
+                    static_cast<uint64_t>(self->audio_codec_->input_sample_rate()) * channels *
+                    maximum_seconds;
+                if ((!meter_only || channels == channel_peaks.size()) &&
+                    (meter_only || writer.Open(path, self->audio_codec_->input_sample_rate(),
+                                               channels, probe_id != 0))) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    auto* diagnostic =
+                        static_cast<HiYaKaDiagnosticAudioCodec*>(self->audio_codec_.get());
+                    const bool capture_started = diagnostic->StartInputTap();
+#else
+                    const bool capture_started = true;
                     self->audio_codec_->EnableInput(true);
                     vTaskDelay(pdMS_TO_TICKS(150));
                     self->audio_codec_->LogInputDiagnostics();
@@ -770,34 +1814,78 @@ private:
                     gpio_dump_io_configuration(stdout,
                                                (1ULL << YAKA_AUDIO_WS_GPIO) |
                                                (1ULL << YAKA_AUDIO_DIN_GPIO));
-                    ESP_LOGI(TAG, "BRINGUP MIC RECORD START: %s channels=%u; R42/R45 measurement valid while red LEDs are on",
-                             path, static_cast<unsigned>(channels));
-                    constexpr std::size_t kFramesPerChunk = 320;
-                    constexpr uint32_t kMaximumSeconds = 180;
-                    const uint64_t sample_limit =
-                        static_cast<uint64_t>(self->audio_codec_->input_sample_rate()) *
-                        channels * kMaximumSeconds;
+#endif
+                    if (capture_started) {
+                        if (meter_only) {
+                            ESP_LOGI(TAG, "BRINGUP MIC level begin: channels=%u rate=%d",
+                                     static_cast<unsigned>(channels),
+                                     self->audio_codec_->input_sample_rate());
+                        } else {
+                            ESP_LOGI(TAG, "BRINGUP MIC RECORD START: %s channels=%u", path,
+                                     static_cast<unsigned>(channels));
+                        }
+                    }
                     std::vector<int16_t> samples(kFramesPerChunk * channels, 0);
-                    while (!self->lab_record_stop_requested_.load() &&
+                    bool read_ok = capture_started;
+                    while (read_ok && !self->lab_record_stop_requested_.load() &&
                            samples_written < sample_limit) {
-                        if (!self->audio_codec_->InputData(samples) ||
-                            !writer.Append(samples.data(), samples.size())) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                        const bool read = diagnostic->ReadInputTap(samples);
+#else
+                        const bool read = self->audio_codec_->InputData(samples);
+#endif
+                        if (!read ||
+                            (!meter_only && !writer.Append(samples.data(), samples.size()))) {
                             ESP_LOGE(TAG, "BRINGUP MIC RECORD read/write failed");
+                            read_ok = false;
                             break;
                         }
-                        for (int16_t sample : samples) {
-                            const int magnitude = sample < 0 ? -static_cast<int>(sample)
-                                                             : static_cast<int>(sample);
-                            peak = std::max(peak, magnitude);
+                        if (meter_only) {
+                            for (size_t i = 0; i < samples.size(); ++i) {
+                                const int sample = samples[i];
+                                const size_t channel = i % channel_peaks.size();
+                                channel_peaks[channel] =
+                                    std::max(channel_peaks[channel], std::abs(sample));
+                                channel_squares[channel] += static_cast<uint64_t>(sample * sample);
+                            }
+                        } else {
+                            for (int16_t sample : samples) {
+                                peak = std::max(peak, std::abs(static_cast<int>(sample)));
+                            }
                         }
                         samples_written += samples.size();
                     }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    if (capture_started && !diagnostic->StopInputTap())
+                        read_ok = false;
+#else
                     self->audio_codec_->EnableInput(false);
+#endif
+                    complete = read_ok && (samples_written == sample_limit ||
+                                           (probe_id == 0 && !meter_only && samples_written != 0));
                 }
-                const bool closed = writer.Close();
-                ESP_LOGI(TAG, "BRINGUP MIC RECORD STOP: %s samples=%llu peak=%d wav_closed=%d",
-                         path, static_cast<unsigned long long>(samples_written), peak,
-                         closed);
+                if (meter_only) {
+                    const auto frames = samples_written / channel_peaks.size();
+                    const double divisor = frames == 0 ? 1 : frames;
+                    ESP_LOGI(
+                        TAG,
+                        "BRINGUP MIC level result: ok=%d frames=%llu peaks=%d,%d rms=%.2f,%.2f",
+                        complete, static_cast<unsigned long long>(frames), channel_peaks[0],
+                        channel_peaks[1], std::sqrt(channel_squares[0] / divisor),
+                        std::sqrt(channel_squares[1] / divisor));
+                } else {
+                    const bool closed = writer.Close();
+                    ESP_LOGI(TAG,
+                             "BRINGUP MIC RECORD STOP: %s samples=%llu peak=%d wav_closed=%d "
+                             "complete=%d",
+                             path, static_cast<unsigned long long>(samples_written), peak, closed,
+                             complete);
+                    if (probe_id != 0 && closed && complete) {
+                        self->lab_last_probe_id_.store(probe_id);
+                        ESP_LOGI(TAG, "BRINGUP MIC probe saved id=%08" PRIx32 " pcm_bytes=%lu",
+                                 probe_id, static_cast<unsigned long>(writer.data_bytes()));
+                    }
+                }
                 Application::GetInstance().Schedule([self]() {
                     if (self->feedback_ != nullptr) {
                         self->feedback_->SetLabRecordingIndicator(false);
@@ -831,6 +1919,18 @@ private:
                     ESP_LOGI(TAG, "BRINGUP key: name=%s gesture=%s",
                              PhysicalKeyName(key),
                              gesture == hi_yaka::KeyGesture::kLongPress ? "LONG" : "PRESS");
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    if (launcher_active_ && gesture == hi_yaka::KeyGesture::kPress) {
+                        launcher_last_key_ = PhysicalKeyName(key);
+                    }
+                    if (launcher_active_ && gesture == hi_yaka::KeyGesture::kPress &&
+                        key != hi_yaka::PhysicalKey::kPrimary &&
+                        key != hi_yaka::PhysicalKey::kSecondary) {
+                        HandleLauncherKey(key);
+                        RefreshLauncher();
+                        return;
+                    }
+#endif
 #if CONFIG_HI_YAKA_ENABLE_FEEDBACK
                     if (key == hi_yaka::PhysicalKey::kPrimary &&
                         gesture == hi_yaka::KeyGesture::kPress && feedback_ != nullptr) {
@@ -842,6 +1942,36 @@ private:
                         gesture == hi_yaka::KeyGesture::kPress) {
                         ToggleLabRecording();
                     }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                    if (key == hi_yaka::PhysicalKey::kConfirm &&
+                        gesture == hi_yaka::KeyGesture::kPress) {
+                        ESP_LOGI(TAG, "BRINGUP NFC scan requested: started=%d", BeginNfcScan());
+                    }
+                    if (key == hi_yaka::PhysicalKey::kSecondary &&
+                        gesture == hi_yaka::KeyGesture::kPress) {
+                        SetImuMonitoring(true);
+                    }
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    if (key == hi_yaka::PhysicalKey::kConfirm &&
+                        gesture == hi_yaka::KeyGesture::kLongPress && pa_gpio_ready_ &&
+                        audio_codec_ != nullptr && !lab_record_active_ &&
+                        !speaker_probe_running_.exchange(true)) {
+                        const BaseType_t created = xTaskCreate(
+                            [](void* context) {
+                                auto* self = static_cast<HiYaKaBoard*>(context);
+                                static_cast<HiYaKaDiagnosticAudioCodec*>(self->audio_codec_.get())
+                                    ->PlaySpeakerProbe();
+                                self->speaker_probe_running_ = false;
+                                vTaskDelete(nullptr);
+                            },
+                            "hi_yaka_pa", 6144, this, 4, nullptr);
+                        if (created != pdPASS) {
+                            speaker_probe_running_ = false;
+                            ESP_LOGE(TAG, "speaker probe task creation failed");
+                        }
+                    }
+#endif
+#endif
 #endif
 #if CONFIG_HI_YAKA_ENABLE_PRODUCT_RUNTIME
                     hi_yaka::RuntimeAdapter::Get().OnPhysicalInput(key, gesture);
@@ -875,6 +2005,13 @@ private:
 
     void ProbeExpectedI2cDevices() {
         for (const auto& device : kExpectedI2cDevices) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+            vTaskDelay(pdMS_TO_TICKS(20) + 1);
+            const esp_err_t first = i2c_master_probe(i2c_bus_, device.address, 100);
+            const esp_err_t immediate = i2c_master_probe(i2c_bus_, device.address, 100);
+            ESP_LOGI(TAG, "first-article I2C %s 0x%02X: idle_first=%s immediate=%s", device.name,
+                     device.address, esp_err_to_name(first), esp_err_to_name(immediate));
+#else
             esp_err_t result = i2c_master_probe(i2c_bus_, device.address, 100);
             if (result == ESP_OK) {
                 ESP_LOGI(TAG, "I2C present: %s at 0x%02X", device.name, device.address);
@@ -882,6 +2019,7 @@ private:
                 ESP_LOGW(TAG, "I2C missing: %s at 0x%02X (%s)", device.name, device.address,
                          esp_err_to_name(result));
             }
+#endif
         }
     }
 
@@ -907,7 +2045,8 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(4000));
                 ESP_LOGI(TAG, "BRINGUP BEGIN: bounded unified peripheral diagnostics");
 
-                if (self->pca9557_ != nullptr) {
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE
+                if (self->backlight_ != nullptr) {
                     uint8_t output = 0;
                     uint8_t configuration = 0;
                     esp_err_t result = self->pca9557_->SetOutputBit(
@@ -924,6 +2063,7 @@ private:
                              configuration,
                              static_cast<unsigned>((output >> YAKA_PCA9557_LCD_BL_BIT) & 1U));
                 }
+#endif
 
                 ESP_LOGI(TAG, "BRINGUP PN532 delayed address probe: %s",
                          esp_err_to_name(i2c_master_probe(self->i2c_bus_,
@@ -961,6 +2101,7 @@ private:
                              sample.angular_rate_dps[2], sample.temperature_c);
                 }
 
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE
                 if (self->pn532_ != nullptr) {
                     HiYaKaNfcTag tag{};
                     const HiYaKaNfcPollResult result =
@@ -976,9 +2117,17 @@ private:
                     }
                     self->pn532_->SetRfOff();
                 }
+#endif
 
                 ESP_LOGI(TAG,
                          "BRINGUP READY: PWR_A pulses motor; ACT_B toggles microphone WAV and red lights");
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                ESP_LOGI(TAG,
+                         "BRINGUP ACT_A scans NFC; PWR_B samples IMU; hold ACT_A for speaker after "
+                         "power checks");
+                self->SetImuMonitoring(true);
+                self->StartImuConsole();
+#endif
                 vTaskDelete(nullptr);
             },
             "hi_yaka_diag", 6144, this, 4, nullptr);
@@ -989,6 +2138,40 @@ private:
 #endif
 
 public:
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    void OnApplicationReady() override {
+        if (!display_ || launcher_active_)
+            return;
+        {
+            DisplayLockGuard lock(display_.get());
+            if (!lock)
+                return;
+            launcher_.Initialize(*display_);
+        }
+        if (xTaskCreate([](void* context) { static_cast<HiYaKaBoard*>(context)->RunLauncherIo(); },
+                        "yaka_launcher_io", 4096, this, 2, &launcher_io_task_) != pdPASS) {
+            ESP_LOGE(TAG, "failed to start launcher I/O task");
+        }
+        esp_timer_create_args_t args{};
+        args.callback = [](void* context) {
+            auto* self = static_cast<HiYaKaBoard*>(context);
+            if (self->launcher_tick_queued_.exchange(true))
+                return;
+            Application::GetInstance().Schedule([self]() {
+                self->launcher_tick_queued_ = false;
+                self->RefreshLauncher();
+            });
+        };
+        args.arg = this;
+        args.name = "yaka_launcher";
+        launcher_active_ = true;
+        if (esp_timer_create(&args, &launcher_timer_) == ESP_OK &&
+            esp_timer_start_periodic(launcher_timer_, 250000) != ESP_OK) {
+            esp_timer_delete(launcher_timer_);
+            launcher_timer_ = nullptr;
+        }
+    }
+#endif
     HiYaKaBoard() {
         ForcePaDisabled();
         LogPlatformBaseline();
@@ -999,7 +2182,8 @@ public:
 #else
         ESP_LOGI(TAG, "audio A/B: startup address scans skipped");
 #endif
-#if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS && !CONFIG_HI_YAKA_AUDIO_AB_DIAGNOSTICS
+#if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS && !CONFIG_HI_YAKA_AUDIO_AB_DIAGNOSTICS && \
+    !CONFIG_HI_YAKA_FIRST_ARTICLE
         ScanI2cBusForDiagnostics();
 #endif
 #if CONFIG_HI_YAKA_ENABLE_DISPLAY
@@ -1141,7 +2325,13 @@ public:
                     }
                     vTaskDelay(pdMS_TO_TICKS(50));
                 }
-                self->pn532_->SetRfOff();
+                const esp_err_t rf_off = self->pn532_->SetRfOff();
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                ESP_LOGI(TAG, "BRINGUP NFC RF off: %s", esp_err_to_name(rf_off));
+#else
+                if (rf_off != ESP_OK)
+                    ESP_LOGW(TAG, "NFC RF off failed: %s", esp_err_to_name(rf_off));
+#endif
                 const bool cancelled = self->nfc_scan_cancelled_.load();
                 if (found) {
                     ESP_LOGI(TAG,
@@ -1154,6 +2344,14 @@ public:
                 }
                 self->nfc_scan_running_.store(false);
                 if (!cancelled) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    Application::GetInstance().Schedule([self, found, result]() {
+                        self->launcher_nfc_result_ = found ? "已识别标签"
+                                                     : result == HiYaKaNfcPollResult::kNoTarget
+                                                         ? "未检测到标签"
+                                                         : "寻卡失败";
+                    });
+#endif
                     Application::GetInstance().Schedule([found]() {
                         hi_yaka::RuntimeAdapter::Get().OnNfcScanCompleted(found);
                     });
@@ -1173,26 +2371,53 @@ public:
 
     void CancelNfcScan() { nfc_scan_cancelled_.store(true); }
 
-    void SetImuMonitoring(bool enabled) {
+    bool SetImuMonitoring(bool enabled) {
 #if CONFIG_HI_YAKA_ENABLE_AUXILIARY_SENSORS
         imu_monitoring_.store(enabled);
         if (!enabled || qmi8658a_ == nullptr || !qmi8658a_->ready()) {
-            return;
+            return false;
         }
         bool expected = false;
         if (!imu_task_running_.compare_exchange_strong(expected, true)) {
-            return;
+            return false;
         }
         const BaseType_t created = xTaskCreate(
             [](void* context) {
                 auto* self = static_cast<HiYaKaBoard*>(context);
                 unsigned sample_index = 0;
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                const int64_t deadline = esp_timer_get_time() + kImuSampleWindowUs;
+                unsigned failures = 0;
+                const uint32_t pca_at_start = self->PcaTransactionSequence();
+                ESP_LOGI(TAG, "BRINGUP IMU monitoring start: duration_ms=5000 poll_ticks=%u",
+                         static_cast<unsigned>(pdMS_TO_TICKS(2)));
+                while (self->imu_monitoring_.load() && esp_timer_get_time() < deadline) {
+#else
                 while (self->imu_monitoring_.load()) {
+#endif
                     HiYaKaImuSample sample{};
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                    HiYaKaImuReadTrace trace{};
+                    const uint32_t pca_before = self->PcaTransactionSequence();
+                    const int64_t started = esp_timer_get_time();
+                    const esp_err_t result = self->qmi8658a_->ReadSample(&sample, 100, &trace);
+                    if (result != ESP_OK) {
+                        ++failures;
+                        ESP_LOGW(TAG,
+                                 "IMU monitor read failed: %s stage=%s status=0x%02X reads=%u "
+                                 "elapsed_us=%lld pca_seq=%" PRIu32 "->%" PRIu32,
+                                 esp_err_to_name(result), trace.stage, trace.status,
+                                 trace.status_reads,
+                                 static_cast<long long>(esp_timer_get_time() - started), pca_before,
+                                 self->PcaTransactionSequence());
+                    }
+#else
                     const esp_err_t result = self->qmi8658a_->ReadSample(&sample, 100);
                     if (result != ESP_OK) {
                         ESP_LOGW(TAG, "IMU monitor read failed: %s", esp_err_to_name(result));
-                    } else if ((sample_index++ % 10) == 0) {
+                    }
+#endif
+                    if (result == ESP_OK && (sample_index++ % 10) == 0) {
                         ESP_LOGI(TAG,
                                  "IMU monitor: accel_g=[%.3f %.3f %.3f] gyro_dps=[%.2f %.2f %.2f]",
                                  sample.acceleration_g[0], sample.acceleration_g[1],
@@ -1201,6 +2426,13 @@ public:
                     }
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+                self->imu_monitoring_.store(false);
+                ESP_LOGI(TAG,
+                         "BRINGUP IMU monitoring complete: samples=%u failures=%u pca_seq=%" PRIu32
+                         "->%" PRIu32,
+                         sample_index, failures, pca_at_start, self->PcaTransactionSequence());
+#endif
                 self->imu_task_running_.store(false);
                 vTaskDelete(nullptr);
             },
@@ -1209,8 +2441,10 @@ public:
             imu_task_running_.store(false);
             imu_monitoring_.store(false);
         }
+        return created == pdPASS;
 #else
         (void)enabled;
+        return false;
 #endif
     }
 

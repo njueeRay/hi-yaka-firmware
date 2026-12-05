@@ -657,10 +657,26 @@ void BoxAudioCodec::EnableOutput(bool enable) {
             .sample_rate = (uint32_t)output_sample_rate_,
             .mclk_multiple = 0,
         };
-        ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+        const int open_result = esp_codec_dev_open(output_dev_, &fs);
+        if (graceful_init_failure_ && open_result != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "output open failed: codec result=%d", open_result);
+            return;
+        }
+        ESP_ERROR_CHECK(open_result);
+        const int volume_result = esp_codec_dev_set_out_vol(output_dev_, output_volume_);
+        if (graceful_init_failure_ && volume_result != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "output volume failed: codec result=%d", volume_result);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_close(output_dev_));
+            return;
+        }
+        ESP_ERROR_CHECK(volume_result);
     } else {
-        ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
+        const int close_result = esp_codec_dev_close(output_dev_);
+        if (graceful_init_failure_ && close_result != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "output close failed: codec result=%d", close_result);
+            return;
+        }
+        ESP_ERROR_CHECK(close_result);
     }
     AudioCodec::EnableOutput(enable);
 }

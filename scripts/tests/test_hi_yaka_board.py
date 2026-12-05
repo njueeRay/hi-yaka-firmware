@@ -9,6 +9,39 @@ BOARD_DIR = ROOT / "main" / "boards" / "chatchat" / "hi-yaka"
 
 
 class HiYaKaBoardContractTest(unittest.TestCase):
+    def test_first_article_profile_adds_only_revised_board_options(self):
+        config = json.loads((BOARD_DIR / "config.json").read_text(encoding="utf-8"))
+        builds = {build["name"]: set(build["sdkconfig_append"]) for build in config["builds"]}
+        self.assertEqual(builds["hi-yaka-lab-first-article"], builds["hi-yaka-lab"] | {
+            "CONFIG_HI_YAKA_FIRST_ARTICLE=y",
+            "CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC=y",
+        })
+        self.assertEqual(
+            [name for name, options in builds.items() if "CONFIG_HI_YAKA_FIRST_ARTICLE=y" in options],
+            ["hi-yaka-lab-first-article", "hi-yaka-v3"],
+        )
+        self.assertEqual(
+            builds["hi-yaka-v3"],
+            builds["hi-yaka-lab-first-article"] - {
+                "CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC=y",
+                "CONFIG_WAKE_WORD_DISABLED=y",
+                "CONFIG_USE_ESP_WAKE_WORD=n",
+            } | {
+                "CONFIG_USE_ESP_WAKE_WORD=y",
+                "CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE=y",
+                "CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER=y",
+                "CONFIG_MBEDTLS_HARDWARE_SHA=n",
+                "CONFIG_MBEDTLS_HARDWARE_AES=n",
+            },
+        )
+
+        header = (BOARD_DIR / "config.h").read_text(encoding="utf-8")
+        article, legacy = header.split("#if CONFIG_HI_YAKA_FIRST_ARTICLE", 1)[1].split("#else", 1)
+        for options, mosi, sclk, width in ((article, 7, 6, 172), (legacy.split("#endif", 1)[0], 6, 7, 200)):
+            self.assertIn(f"#define YAKA_LCD_MOSI_GPIO GPIO_NUM_{mosi}", options)
+            self.assertIn(f"#define YAKA_LCD_SCLK_GPIO GPIO_NUM_{sclk}", options)
+            self.assertIn(f"#define YAKA_LCD_WIDTH {width}", options)
+
     def test_board_identity_and_no_psram_policy(self):
         config = json.loads((BOARD_DIR / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(config["manufacturer"], "chatchat")
@@ -138,9 +171,11 @@ class HiYaKaBoardContractTest(unittest.TestCase):
         self.assertIn("parlio_new_tx_unit", lcd_io)
         self.assertNotIn("spi_bus_initialize", lcd_io)
         self.assertNotIn("spi_bus_add_device", lcd_io)
-        self.assertIn("tx_config.data_width = 4", lcd_io)
+        self.assertIn("tx_config.data_width = clock_on_data_line ? 2 : 4", lcd_io)
+        self.assertIn("tx_config.data_gpio_nums[1] = YAKA_LCD_SCLK_GPIO", lcd_io)
         self.assertIn("chunk_size * 32", lcd_io)
         self.assertIn("EncodeSerialBytes", lcd_io)
+        self.assertIn("EncodeDataAndClock", lcd_io)
         self.assertIn("return result;", lcd_io)
         self.assertIn("lcd_cmd == LCD_CMD_CASET", lcd_io)
         self.assertIn("release_failed_flush", lcd_io)

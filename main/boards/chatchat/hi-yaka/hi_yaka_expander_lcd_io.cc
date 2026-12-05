@@ -3,7 +3,11 @@
 #include "config.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -15,6 +19,7 @@
 #include <esp_heap_caps.h>
 #include <esp_lcd_panel_commands.h>
 #include <esp_lcd_panel_io_interface.h>
+#include <esp_timer.h>
 
 namespace {
 
@@ -31,9 +36,14 @@ struct ExpanderLcdIo {
     parlio_tx_unit_handle_t tx_unit = nullptr;
     HiYaKaPca9557* expander = nullptr;
     uint8_t* encoded_buffer = nullptr;
+    bool clock_on_data_line = false;
     esp_lcd_panel_io_callbacks_t callbacks{};
     void* callback_context = nullptr;
     bool flush_pending = false;
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+    bool profile_active = false;
+    HiYaKaLcdTransferProfile profile{};
+#endif
     std::mutex mutex;
 };
 
@@ -63,9 +73,38 @@ void EncodeSerialBytes(const uint8_t* source, size_t size, uint8_t* destination)
             ((value & 0x01U) != 0 ? 0x01U : 0x00U);
     }
 }
+
+// LSB packing sends four two-bit symbols from each output byte. Line 1
+// emits low/high for each serial bit while line 0 holds that bit across both.
+constexpr auto kDataAndClockWords = [] {
+    std::array<uint32_t, 256> words{};
+    for (unsigned value = 0; value < words.size(); ++value) {
+        for (unsigned pair = 0; pair < 4; ++pair) {
+            const unsigned shift = 7 - 2 * pair;
+            const uint32_t packed = 0x88U | ((value >> shift) & 1U ? 0x05U : 0U) |
+                                    ((value >> (shift - 1)) & 1U ? 0x50U : 0U);
+            words[value] |= packed << (pair * 8);
+        }
+    }
+    return words;
+}();
+
+static_assert(std::endian::native == std::endian::little);
+static_assert(kDataAndClockWords[0x80] == 0x8888888dU);
+static_assert(kDataAndClockWords[0x01] == 0xd8888888U);
+
+void EncodeDataAndClock(const uint8_t* source, size_t size, uint8_t* destination) {
+    // The DMA buffer is allocated on a uint32_t boundary.
+    auto* output = std::assume_aligned<alignof(uint32_t)>(destination);
+    for (size_t index = 0; index < size; ++index) {
+        const uint32_t encoded = kDataAndClockWords[source[index]];
+        std::memcpy(output + index * sizeof(encoded), &encoded, sizeof(encoded));
+    }
+}
 #endif
 
-esp_err_t Transmit(ExpanderLcdIo* context, const void* data, size_t size) {
+esp_err_t Transmit(ExpanderLcdIo* context, const void* data, size_t size,
+                   [[maybe_unused]] bool pixels = false) {
     if (size == 0) {
         return ESP_OK;
     }
@@ -97,13 +136,36 @@ esp_err_t Transmit(ExpanderLcdIo* context, const void* data, size_t size) {
 
     while (size > 0) {
         const size_t chunk_size = std::min(size, kSerialChunkBytes);
-        EncodeSerialBytes(source, chunk_size, context->encoded_buffer);
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        const int64_t encode_start = context->profile_active ? esp_timer_get_time() : 0;
+#endif
+        if (context->clock_on_data_line) {
+            EncodeDataAndClock(source, chunk_size, context->encoded_buffer);
+        } else {
+            EncodeSerialBytes(source, chunk_size, context->encoded_buffer);
+        }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        const int64_t dma_start = context->profile_active ? esp_timer_get_time() : 0;
+#endif
         esp_err_t result = parlio_tx_unit_transmit(
             context->tx_unit, context->encoded_buffer, chunk_size * 32,
             &transmit_config);
         if (result == ESP_OK) {
             result = parlio_tx_unit_wait_all_done(context->tx_unit, 250);
         }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+        if (context->profile_active) {
+            const int64_t dma_us = esp_timer_get_time() - dma_start;
+            context->profile.encode_us += dma_start - encode_start;
+            if (pixels) {
+                context->profile.pixel_dma_us += dma_us;
+                ++context->profile.pixel_dma_calls;
+            } else {
+                context->profile.command_dma_us += dma_us;
+                ++context->profile.command_dma_calls;
+            }
+        }
+#endif
         if (result != ESP_OK) {
             return result;
         }
@@ -114,8 +176,23 @@ esp_err_t Transmit(ExpanderLcdIo* context, const void* data, size_t size) {
 #endif
 }
 
+esp_err_t SetControl(ExpanderLcdIo* context, bool selected, bool data_mode) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+    if (context->profile_active) {
+        const int64_t start = esp_timer_get_time();
+        const esp_err_t result = context->expander->SetLcdControl(selected, data_mode);
+        const int64_t elapsed = esp_timer_get_time() - start;
+        context->profile.control_us += elapsed;
+        context->profile.max_control_us = std::max(context->profile.max_control_us, elapsed);
+        ++context->profile.control_calls;
+        return result;
+    }
+#endif
+    return context->expander->SetLcdControl(selected, data_mode);
+}
+
 esp_err_t FinishTransaction(ExpanderLcdIo* context, esp_err_t result) {
-    const esp_err_t deselect = context->expander->SetLcdControl(false, true);
+    const esp_err_t deselect = SetControl(context, false, true);
     return result == ESP_OK ? deselect : result;
 }
 
@@ -145,13 +222,13 @@ esp_err_t TxParam(esp_lcd_panel_io_t* io, int lcd_cmd, const void* param,
             context->flush_pending = true;
         }
 
-        result = context->expander->SetLcdControl(true, false);
+        result = SetControl(context, true, false);
         if (result == ESP_OK && lcd_cmd >= 0) {
             const uint8_t command = static_cast<uint8_t>(lcd_cmd);
             result = Transmit(context, &command, sizeof(command));
         }
         if (result == ESP_OK && param_size > 0) {
-            result = context->expander->SetLcdControl(true, true);
+            result = SetControl(context, true, true);
             if (result == ESP_OK) {
                 result = Transmit(context, param, param_size);
             }
@@ -177,15 +254,15 @@ esp_err_t TxColor(esp_lcd_panel_io_t* io, int lcd_cmd, const void* color,
     esp_err_t result = ESP_OK;
     {
         std::lock_guard<std::mutex> lock(context->mutex);
-        result = context->expander->SetLcdControl(true, false);
+        result = SetControl(context, true, false);
         if (result == ESP_OK && lcd_cmd >= 0) {
             const uint8_t command = static_cast<uint8_t>(lcd_cmd);
             result = Transmit(context, &command, sizeof(command));
         }
         if (result == ESP_OK && color_size > 0) {
-            result = context->expander->SetLcdControl(true, true);
+            result = SetControl(context, true, true);
             if (result == ESP_OK) {
-                result = Transmit(context, color, color_size);
+                result = Transmit(context, color, color_size, true);
             }
         }
         result = FinishTransaction(context, result);
@@ -238,9 +315,24 @@ esp_err_t DeleteIo(esp_lcd_panel_io_t* io) {
 
 }  // namespace
 
-esp_err_t hi_yaka_new_expander_lcd_io(HiYaKaPca9557* expander,
-                                      int clock_hz,
-                                      esp_lcd_panel_io_handle_t* out_io) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE && !CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
+void hi_yaka_start_lcd_transfer_profile(esp_lcd_panel_io_handle_t io) {
+    auto* context = ToContext(io);
+    std::lock_guard<std::mutex> lock(context->mutex);
+    context->profile = {};
+    context->profile_active = true;
+}
+
+HiYaKaLcdTransferProfile hi_yaka_end_lcd_transfer_profile(esp_lcd_panel_io_handle_t io) {
+    auto* context = ToContext(io);
+    std::lock_guard<std::mutex> lock(context->mutex);
+    context->profile_active = false;
+    return context->profile;
+}
+#endif
+
+esp_err_t hi_yaka_new_expander_lcd_io(HiYaKaPca9557* expander, int clock_hz,
+                                      esp_lcd_panel_io_handle_t* out_io, bool clock_on_data_line) {
     if (expander == nullptr || !expander->ready() || clock_hz <= 0 || out_io == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -250,6 +342,7 @@ esp_err_t hi_yaka_new_expander_lcd_io(HiYaKaPca9557* expander,
         return ESP_ERR_NO_MEM;
     }
     context->expander = expander;
+    context->clock_on_data_line = clock_on_data_line;
 #if CONFIG_HI_YAKA_LCD_GPIO_DIAGNOSTIC
     gpio_config_t gpio_setup = {};
     gpio_setup.pin_bit_mask = (1ULL << YAKA_LCD_MOSI_GPIO) | (1ULL << YAKA_LCD_SCLK_GPIO);
@@ -286,19 +379,23 @@ esp_err_t hi_yaka_new_expander_lcd_io(HiYaKaPca9557* expander,
     parlio_tx_unit_config_t tx_config = {};
     tx_config.clk_src = PARLIO_CLK_SRC_DEFAULT;
     tx_config.clk_in_gpio_num = GPIO_NUM_NC;
-    tx_config.output_clk_freq_hz = clock_hz;
-    tx_config.data_width = 4;
+    tx_config.output_clk_freq_hz = clock_on_data_line ? clock_hz * 2 : clock_hz;
+    tx_config.data_width = clock_on_data_line ? 2 : 4;
     for (auto& gpio : tx_config.data_gpio_nums) {
         gpio = GPIO_NUM_NC;
     }
     tx_config.data_gpio_nums[0] = YAKA_LCD_MOSI_GPIO;
-    tx_config.clk_out_gpio_num = YAKA_LCD_SCLK_GPIO;
+    if (clock_on_data_line) {
+        tx_config.data_gpio_nums[1] = YAKA_LCD_SCLK_GPIO;
+    }
+    tx_config.clk_out_gpio_num = clock_on_data_line ? GPIO_NUM_NC : YAKA_LCD_SCLK_GPIO;
     tx_config.valid_gpio_num = GPIO_NUM_NC;
     tx_config.trans_queue_depth = 1;
     tx_config.max_transfer_size = kEncodedChunkBytes;
     tx_config.dma_burst_size = 64;
     tx_config.shift_edge = PARLIO_SHIFT_EDGE_NEG;
-    tx_config.bit_pack_order = PARLIO_BIT_PACK_ORDER_MSB;
+    tx_config.bit_pack_order =
+        clock_on_data_line ? PARLIO_BIT_PACK_ORDER_LSB : PARLIO_BIT_PACK_ORDER_MSB;
 
     esp_err_t result = parlio_new_tx_unit(&tx_config, &context->tx_unit);
     if (result == ESP_OK) {

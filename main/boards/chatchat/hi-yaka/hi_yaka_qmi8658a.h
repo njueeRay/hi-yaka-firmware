@@ -16,13 +16,21 @@ struct HiYaKaImuSample {
     int64_t timestamp_us = 0;
 };
 
+struct HiYaKaImuReadTrace {
+    // Names identify the operation still in progress when ReadSample returns.
+    const char* stage = "not-ready";
+    uint8_t status = 0;
+    unsigned status_reads = 0;
+};
+
 class HiYaKaQmi8658a final {
 public:
     explicit HiYaKaQmi8658a(i2c_master_bus_handle_t bus);
     ~HiYaKaQmi8658a();
 
     esp_err_t Initialize();
-    esp_err_t ReadSample(HiYaKaImuSample* sample, uint32_t timeout_ms = 100);
+    esp_err_t ReadSample(HiYaKaImuSample* sample, uint32_t timeout_ms = 100,
+                         HiYaKaImuReadTrace* trace = nullptr);
     esp_err_t Shutdown();
 
     bool ready() const { return ready_; }

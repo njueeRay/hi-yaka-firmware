@@ -149,7 +149,8 @@ esp_err_t HiYaKaQmi8658a::Initialize() {
     return ESP_OK;
 }
 
-esp_err_t HiYaKaQmi8658a::ReadSample(HiYaKaImuSample* sample, uint32_t timeout_ms) {
+esp_err_t HiYaKaQmi8658a::ReadSample(HiYaKaImuSample* sample, uint32_t timeout_ms,
+                                     HiYaKaImuReadTrace* trace) {
     if (!ready_ || sample == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -157,9 +158,16 @@ esp_err_t HiYaKaQmi8658a::ReadSample(HiYaKaImuSample* sample, uint32_t timeout_m
     const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
     uint8_t status = 0;
     do {
+        if (trace != nullptr)
+            trace->stage = "status-i2c";
         const esp_err_t result = ReadRegister(kStatus0Register, &status);
         if (result != ESP_OK) {
             return result;
+        }
+        if (trace != nullptr) {
+            trace->stage = "data-ready";
+            trace->status = status;
+            ++trace->status_reads;
         }
         if ((status & kAccelAndGyroDataReady) == kAccelAndGyroDataReady) {
             break;
@@ -170,6 +178,8 @@ esp_err_t HiYaKaQmi8658a::ReadSample(HiYaKaImuSample* sample, uint32_t timeout_m
         return ESP_ERR_TIMEOUT;
     }
 
+    if (trace != nullptr)
+        trace->stage = "sample-i2c";
     std::array<uint8_t, 14> bytes{};
     const esp_err_t result =
         ReadRegisters(kTemperatureLowRegister, bytes.data(), bytes.size());

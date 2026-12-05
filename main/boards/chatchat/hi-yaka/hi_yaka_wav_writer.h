@@ -10,7 +10,7 @@ public:
     HiYaKaWavWriter() = default;
     ~HiYaKaWavWriter();
 
-    bool Open(const char* path, uint32_t sample_rate, uint16_t channels);
+    bool Open(const char* path, uint32_t sample_rate, uint16_t channels, bool exclusive = false);
     bool Append(const int16_t* samples, std::size_t sample_count);
     bool Close();
 

@@ -10,6 +10,12 @@
 
 namespace {
 constexpr char kTag[] = "HiYaKaPN532";
+#if CONFIG_HI_YAKA_FIRST_ARTICLE
+// First-article latency comparison. The other I2C devices keep their defaults.
+constexpr uint32_t kNfcClockHz = 400000;
+#else
+constexpr uint32_t kNfcClockHz = YAKA_I2C_FREQUENCY_HZ;
+#endif
 }
 
 HiYaKaPn532::HiYaKaPn532(i2c_master_bus_handle_t bus) : bus_handle_(bus) {}
@@ -32,8 +38,7 @@ esp_err_t HiYaKaPn532::Initialize() {
 
     // The PN532 shares I2C0 with the codecs, expander and IMU. IRQ and
     // RES&OFF are not routed to the MCU, so this board must use bounded polling.
-    bus_ = pn532_i2c_attach(YAKA_I2C_PORT, YAKA_PN532_I2C_ADDRESS,
-                            YAKA_I2C_FREQUENCY_HZ);
+    bus_ = pn532_i2c_attach(YAKA_I2C_PORT, YAKA_PN532_I2C_ADDRESS, kNfcClockHz);
     if (bus_ == nullptr) {
         return ESP_FAIL;
     }
@@ -51,11 +56,12 @@ esp_err_t HiYaKaPn532::Initialize() {
         bus_ = nullptr;
         return ESP_ERR_INVALID_RESPONSE;
     }
-    ESP_LOGI(kTag, "ready: IC=0x%02lX version=%lu.%lu support=0x%02lX polling-only",
+    ESP_LOGI(kTag, "ready: IC=0x%02lX version=%lu.%lu support=0x%02lX polling-only scl_hz=%lu",
              static_cast<unsigned long>((firmware_version_ >> 24) & 0xFF),
              static_cast<unsigned long>((firmware_version_ >> 16) & 0xFF),
              static_cast<unsigned long>((firmware_version_ >> 8) & 0xFF),
-             static_cast<unsigned long>(firmware_version_ & 0xFF));
+             static_cast<unsigned long>(firmware_version_ & 0xFF),
+             static_cast<unsigned long>(kNfcClockHz));
     return ESP_OK;
 }
 

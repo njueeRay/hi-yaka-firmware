@@ -126,6 +126,8 @@ void Application::Initialize() {
 #endif
     });
 
+    board.OnApplicationReady();
+
     // Start the clock timer to update the status bar
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
@@ -331,6 +333,9 @@ void Application::HandleNetworkConnectedEvent() {
             return;
         }
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+        voice_activation_complete_ = false;
+#endif
         xTaskCreate(
             [](void* arg) {
                 Application* app = static_cast<Application*>(arg);
@@ -366,6 +371,9 @@ void Application::HandleNetworkDisconnectedEvent() {
 void Application::HandleActivationDoneEvent() {
     ESP_LOGI(TAG, "Activation done");
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    voice_activation_complete_ = true;
+#endif
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
 
@@ -399,6 +407,21 @@ void Application::ActivationTask() {
     // Create OTA object for activation process
     ota_ = std::make_unique<Ota>();
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    const bool assets_ready = Assets::GetInstance().Apply(false);
+    ESP_LOGI(TAG, "BRINGUP voice assets applied=%d", assets_ready);
+    if (assets_ready) {
+        audio_service_.EnableWakeWordDetection(true);
+        ESP_LOGI(TAG, "BRINGUP local voice recognition running=%d",
+                 audio_service_.IsWakeWordRunning());
+    }
+    CheckNewVersion();
+    if (ota_->HasMqttConfig() || ota_->HasWebsocketConfig()) {
+        InitializeProtocol();
+    } else {
+        ESP_LOGW(TAG, "BRINGUP voice protocol unavailable after provisioning");
+    }
+#else
     // Check for new assets version
     CheckAssetsVersion();
 
@@ -407,6 +430,7 @@ void Application::ActivationTask() {
 
     // Initialize the protocol
     InitializeProtocol();
+#endif
 
     // Signal completion to main loop
     xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
@@ -523,12 +547,14 @@ void Application::CheckNewVersion() {
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
                 return;  // This line will never be reached after reboot
             }
             // If upgrade failed, continue to normal operation
         }
+#endif
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
@@ -759,6 +785,20 @@ void Application::InitializeProtocol() {
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+    // Pairing belongs to the voice page. Keep its code visible there without
+    // injecting digit prompts into music or other foreground applications.
+    auto* display = Board::GetInstance().GetDisplay();
+    display->SetStatus(Lang::Strings::ACTIVATION);
+    display->SetEmotion("link");
+    std::string label = message;
+    if (!code.empty() && label.find(code) == std::string::npos) {
+        if (!label.empty())
+            label += '\n';
+        label += code;
+    }
+    display->SetChatMessage("system", label.c_str());
+#else
     struct digit_sound {
         char digit;
         const std::string_view& sound;
@@ -780,6 +820,7 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
             audio_service_.PlaySound(it->sound);
         }
     }
+#endif
 }
 
 void Application::Alert(const char* status, const char* message, const char* emotion,
@@ -809,6 +850,22 @@ void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVEN
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+void Application::CloseLauncherVoiceSession() {
+    if (!voice_activation_complete_) {
+        return;
+    }
+    if (GetDeviceState() == kDeviceStateSpeaking)
+        AbortSpeaking(kAbortReasonNone);
+    if (protocol_ && protocol_->IsAudioChannelOpened())
+        protocol_->CloseAudioChannel();
+    if (GetDeviceState() == kDeviceStateConnecting || GetDeviceState() == kDeviceStateListening ||
+        GetDeviceState() == kDeviceStateSpeaking) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+#endif
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
@@ -928,7 +985,17 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (!protocol_) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    const bool activation_complete = voice_activation_complete_;
+#else
+    constexpr bool activation_complete = true;
+#endif
+    if (!activation_complete || !protocol_) {
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+        ESP_LOGW(TAG, "BRINGUP local wake detected: %s; voice protocol unavailable",
+                 audio_service_.GetLastWakeWord().c_str());
+        audio_service_.EnableWakeWordDetection(true);
+#endif
         return;
     }
 
