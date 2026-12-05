@@ -344,12 +344,13 @@ bool HiYaKaBargeIn::DetectPlaybackSpeech(std::vector<int16_t>& data) {
         max_process_us_ =
             std::max(max_process_us_, static_cast<uint32_t>(esp_timer_get_time() - started));
         ++processed_frames_;
+        // The lag search spans the previous and current reference frames.
+        const auto evidence = speech_detected_ ? SpeechEvidence::Quiet : ClassifySpeechFrame();
         std::memcpy(reference_history_, reference, sizeof(cleaned_));
         if (speech_detected_) {
             data.assign(cleaned_, cleaned_ + kAecSamples);
             return true;
         }
-        const auto evidence = ClassifySpeechFrame();
         const bool echo = evidence == SpeechEvidence::SpeakerEcho;
         echo_frames_ += echo;
         AppendSpeechHistory(!echo);
