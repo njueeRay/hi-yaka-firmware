@@ -37,7 +37,8 @@
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
-
+#define MAIN_EVENT_PLAYBACK_SPEECH (1 << 14)
+#define MAIN_EVENT_VOICE_PLAYBACK_START (1 << 15)
 
 enum AecMode {
     kAecOff,
@@ -155,6 +156,9 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    bool resume_interrupted_speech_ = false;
+#endif
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
@@ -171,6 +175,9 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    void HandlePlaybackSpeechEvent();
+#endif
     void ContinueOpenAudioChannel(ListeningMode mode);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);

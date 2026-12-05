@@ -6,6 +6,7 @@
 #include "display/lcd_display.h"
 #include "hi_yaka_adc.h"
 #include "hi_yaka_audio_ab.h"
+#include "hi_yaka_barge_in.h"
 #include "hi_yaka_expander_lcd_io.h"
 #include "hi_yaka_feedback.h"
 #include "hi_yaka_input.h"
@@ -217,6 +218,23 @@ class HiYaKaDiagnosticAudioCodec final : public BoxAudioCodec {
 public:
     using BoxAudioCodec::BoxAudioCodec;
 
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    void SetPlaybackSpeechHelper(HiYaKaBargeIn& helper) { playback_speech_ = &helper; }
+
+    bool EnablePlaybackSpeechDetection(bool enable) override {
+        if (!playback_speech_ || !i2s_event_callbacks_ready())
+            return false;
+        if (enable)
+            return playback_speech_->Start();
+        playback_speech_->Stop();
+        return false;
+    }
+
+    bool DetectPlaybackSpeech(std::vector<int16_t>& data) override {
+        return playback_speech_ && playback_speech_->DetectPlaybackSpeech(data);
+    }
+#endif
+
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
     // Wake and the lab recorder share the AudioService input read. The writer
     // task receives copies without holding up I2S or writing to TF on that path.
@@ -390,6 +408,9 @@ public:
 #endif
 
 private:
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    HiYaKaBargeIn* playback_speech_ = nullptr;
+#endif
 #if CONFIG_HI_YAKA_FIRST_ARTICLE
     std::mutex output_mutex_;
 #endif
@@ -1212,6 +1233,9 @@ private:
     std::unique_ptr<HiYaKaAdc> adc_;
     std::unique_ptr<HiYaKaInput> input_;
     std::unique_ptr<HiYaKaFeedback> feedback_;
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    HiYaKaBargeIn playback_speech_;
+#endif
     std::unique_ptr<BoxAudioCodec> audio_codec_;
     std::unique_ptr<HiYaKaStorage> storage_;
     std::unique_ptr<HiYaKaPn532> pn532_;
@@ -2157,7 +2181,12 @@ private:
 #else
             false,
 #endif
-            true, true);
+            true, true
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+            ,
+            &playback_speech_.callbacks(), &playback_speech_
+#endif
+        );
 #else
             true, 24.0f, 2, 0.0f, YAKA_I2C_PORT,
             ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3, false, false, true);
@@ -2168,6 +2197,10 @@ private:
             ForcePaDisabled();
             return;
         }
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+        static_cast<HiYaKaDiagnosticAudioCodec*>(audio_codec_.get())
+            ->SetPlaybackSpeechHelper(playback_speech_);
+#endif
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
         ESP_LOGI(TAG, "audio codec ready; ES8311 controls PA_EN during output");
 #elif CONFIG_HI_YAKA_FIRST_ARTICLE

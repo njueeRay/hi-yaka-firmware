@@ -172,6 +172,9 @@ void AudioService::Start() {
 }
 
 void AudioService::Stop() {
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    EnablePlaybackSpeechDetection(false);
+#endif
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
@@ -248,10 +251,10 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 }
 
 void AudioService::AudioInputTask() {
-    constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
-                                                  AS_EVENT_WAKE_WORD_RUNNING |
-                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING |
-                                                  AS_EVENT_LOCAL_RECORDING_RUNNING;
+    constexpr EventBits_t kAudioInputActiveBits =
+        AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
+        AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_LOCAL_RECORDING_RUNNING |
+        AS_EVENT_PLAYBACK_SPEECH_RUNNING;
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -315,11 +318,51 @@ void AudioService::AudioInputTask() {
             }
         }
 
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+        if (bits & AS_EVENT_PLAYBACK_SPEECH_RUNNING) {
+            const auto generation = playback_speech_generation_.load();
+            std::vector<int16_t> data;
+            if (ReadAudioData(data, 16000, 160)) {
+                if (codec_->DetectPlaybackSpeech(data)) {
+                    bool first = false;
+                    {
+                        std::lock_guard<std::mutex> lock(playback_speech_mutex_);
+                        if (generation == playback_speech_generation_.load()) {
+                            // Preserve the opening if the handoff runs out of space.
+                            first = playback_speech_pcm_.empty();
+                            playback_speech_pcm_.push_back(std::move(data));
+                        }
+                    }
+                    if (first && callbacks_.on_playback_speech_detected) {
+                        callbacks_.on_playback_speech_detected();
+                    }
+                }
+                continue;
+            }
+        }
+        if (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) {
+            SpeechHandoff speech;
+            {
+                std::lock_guard<std::mutex> lock(playback_speech_mutex_);
+                speech.swap(playback_speech_pcm_);
+            }
+            if (!speech.empty()) {
+                auto* engine = static_cast<LiteAudioEngine*>(audio_engine_.get());
+                unsigned samples = 0;
+                while (!speech.empty()) {
+                    samples += speech.front().size();
+                    engine->FeedVoiceMono(speech.front());
+                    speech.pop_front();
+                }
+                ESP_LOGI(TAG, "Voice interrupt: resumed with %u buffered samples", samples);
+            }
+        }
+#endif
+
         /* Feed the selected audio engine */
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
-            int samples = 160;  // 10ms
             std::vector<int16_t> data;
-            if (ReadAudioData(data, 16000, samples)) {
+            if (ReadAudioData(data, 16000, 160)) {
                 audio_engine_->Feed(std::move(data));
                 continue;
             }
@@ -374,6 +417,15 @@ void AudioService::AudioOutputTask() {
         const bool output_available = task.local_playback_id == 0 || codec_->output_enabled();
         if (output_available) {
             codec_->OutputData(task.pcm);
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+            if (codec_->output_enabled() && task.playback_id == 0 && task.local_playback_id == 0 &&
+                monitor_voice_playback_.exchange(false)) {
+                ESP_LOGI(TAG, "Voice interrupt: first playback PCM submitted");
+                if (callbacks_.on_voice_playback_started) {
+                    callbacks_.on_voice_playback_started();
+                }
+            }
+#endif
             last_output_time_ = std::chrono::steady_clock::now();
             debug_statistics_.playback_count++;
         }
@@ -448,7 +500,15 @@ void AudioService::OpusCodecTask() {
             task.media_position_ms = packet->media_position_ms;
             task.local_playback_id = local_playback_id;
 
-            SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
+            int decode_sample_rate = packet->sample_rate;
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+            if (!local && packet->playback_id == 0) {
+                // Opus can decode the same packets at the DAC rate. Leave verified
+                // local media and notifications on their own decode path.
+                decode_sample_rate = codec_->output_sample_rate();
+            }
+#endif
+            SetDecodeSampleRate(decode_sample_rate, packet->frame_duration);
             const bool stream_changed = local_playback_id != decoder_local_playback_id;
             decoder_local_playback_id = local_playback_id;
             if (stream_changed && output_resampler_ != nullptr) {
@@ -665,7 +725,13 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     }
 }
 
-bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+void AudioService::AllowIncomingVoice(bool allow) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    incoming_voice_allowed_ = allow;
+}
+
+bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait,
+                                           bool incoming_voice) {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
@@ -678,7 +744,8 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
             return false;
         }
     }
-    if (service_stopped_.load() || generation != playback_generation_) {
+    if (service_stopped_.load() || generation != playback_generation_ ||
+        (incoming_voice && !incoming_voice_allowed_)) {
         return false;
     }
     DiscardLocalPlaybackLocked();
@@ -817,6 +884,37 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
     return nullptr;
 }
 
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+bool AudioService::EnablePlaybackSpeechDetection(bool enable, bool keep_speech) {
+    if (!enable) {
+        monitor_voice_playback_ = false;
+        xEventGroupClearBits(event_group_, AS_EVENT_PLAYBACK_SPEECH_RUNNING);
+        if (!keep_speech) {
+            std::lock_guard<std::mutex> lock(playback_speech_mutex_);
+            ++playback_speech_generation_;
+            playback_speech_pcm_.clear();
+        }
+        if (playback_speech_enabled_.exchange(false)) {
+            codec_->EnablePlaybackSpeechDetection(false);
+        }
+        return false;
+    }
+
+    if (!playback_speech_enabled_.load()) {
+        {
+            std::lock_guard<std::mutex> lock(playback_speech_mutex_);
+            ++playback_speech_generation_;
+            playback_speech_pcm_.clear();
+        }
+        playback_speech_enabled_ = codec_->EnablePlaybackSpeechDetection(true);
+        if (playback_speech_enabled_.load()) {
+            xEventGroupSetBits(event_group_, AS_EVENT_PLAYBACK_SPEECH_RUNNING);
+        }
+    }
+    return playback_speech_enabled_.load();
+}
+#endif
+
 void AudioService::EnableWakeWordDetection(bool enable) {
     ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
     if (enable) {
@@ -865,7 +963,7 @@ void AudioService::ReleaseWakeWordResources() {
 #endif
 }
 
-void AudioService::EnableVoiceProcessing(bool enable) {
+void AudioService::EnableVoiceProcessing(bool enable, bool resume_interrupted_speech) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
 
     if (enable) {
@@ -873,7 +971,7 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             return;
         }
         ResetDecoder();
-        audio_input_need_warmup_ = true;
+        audio_input_need_warmup_ = !resume_interrupted_speech;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
             if (input_resampler_ != nullptr) {
@@ -882,6 +980,11 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         }
         audio_engine_->EnableVoiceProcessing(true);
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+        if (resume_interrupted_speech) {
+            EnablePlaybackSpeechDetection(false, true);
+        }
+#endif
     } else {
         if (audio_engine_initialized_) {
             audio_engine_->EnableVoiceProcessing(false);

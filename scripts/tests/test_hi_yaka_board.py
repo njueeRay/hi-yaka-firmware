@@ -46,13 +46,20 @@ class HiYaKaBoardContractTest(unittest.TestCase):
                 "CONFIG_MBEDTLS_HARDWARE_AES=n",
             },
         )
-
         header = (BOARD_DIR / "config.h").read_text(encoding="utf-8")
         article, legacy = header.split("#if CONFIG_HI_YAKA_FIRST_ARTICLE", 1)[1].split("#else", 1)
         for options, mosi, sclk, width in ((article, 7, 6, 172), (legacy.split("#endif", 1)[0], 6, 7, 200)):
             self.assertIn(f"#define YAKA_LCD_MOSI_GPIO GPIO_NUM_{mosi}", options)
             self.assertIn(f"#define YAKA_LCD_SCLK_GPIO GPIO_NUM_{sclk}", options)
             self.assertIn(f"#define YAKA_LCD_WIDTH {width}", options)
+
+    def test_speech_interrupt_stays_opt_in_until_echo_rejection_is_validated(self):
+        config = json.loads((BOARD_DIR / "config.json").read_text(encoding="utf-8"))
+        for build in config["builds"]:
+            self.assertNotIn("CONFIG_HI_YAKA_SPEECH_INTERRUPT=y", build["sdkconfig_append"])
+        kconfig = (ROOT / "main" / "Kconfig.projbuild").read_text(encoding="utf-8")
+        option = kconfig.split("config HI_YAKA_SPEECH_INTERRUPT\n", 1)[1].split("\n    config ", 1)[0]
+        self.assertIn("default n", option)
 
     def test_board_identity_and_no_psram_policy(self):
         config = json.loads((BOARD_DIR / "config.json").read_text(encoding="utf-8"))

@@ -3,11 +3,11 @@
 
 #include "audio_codec.h"
 
+#include <driver/i2c_types.h>
+#include <driver/i2s_common.h>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
-#include <driver/i2c_types.h>
 #include <mutex>
-
 
 class BoxAudioCodec : public AudioCodec {
 private:
@@ -30,9 +30,11 @@ private:
     bool ready_ = false;
     bool tx_enabled_ = false;
     bool rx_enabled_ = false;
+    bool i2s_event_callbacks_ready_ = false;
 
     bool CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
-                              gpio_num_t din);
+                              gpio_num_t din, const i2s_event_callbacks_t* event_callbacks,
+                              void* event_context);
 
     virtual int Read(int16_t* dest, int samples) override;
     virtual int Write(const int16_t* data, int samples) override;
@@ -42,16 +44,17 @@ public:
                   gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
                   gpio_num_t pa_pin, uint8_t es8311_addr, uint8_t es7210_addr, bool input_reference,
                   float input_gain = 30.0f, int reference_gain_channel = -1,
-                  float reference_gain = 0.0f,
-                  i2c_port_t i2c_port = static_cast<i2c_port_t>(1),
-                  uint32_t es7210_mic_mask =
-                      ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
-                  bool speaker_pa_enabled = true,
-                  bool std_stereo_input = false,
-                  bool graceful_init_failure = false);
+                  float reference_gain = 0.0f, i2c_port_t i2c_port = static_cast<i2c_port_t>(1),
+                  uint32_t es7210_mic_mask = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 |
+                                             ES7210_SEL_MIC4,
+                  bool speaker_pa_enabled = true, bool std_stereo_input = false,
+                  bool graceful_init_failure = false,
+                  const i2s_event_callbacks_t* event_callbacks = nullptr,
+                  void* event_context = nullptr);
     virtual ~BoxAudioCodec();
 
     bool ready() const { return ready_; }
+    bool i2s_event_callbacks_ready() const { return i2s_event_callbacks_ready_; }
 
     virtual void SetOutputVolume(int volume) override;
     virtual void EnableInput(bool enable) override;
