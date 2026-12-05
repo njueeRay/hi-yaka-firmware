@@ -9,23 +9,110 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 
 namespace {
 extern const uint8_t kDemoStart[] asm("_binary_hi_yaka_demo_ogg_start");
 extern const uint8_t kDemoEnd[] asm("_binary_hi_yaka_demo_ogg_end");
+
+constexpr uint32_t kRecordingRate = 16000;
+
+uint16_t ReadLe16(const uint8_t* data) {
+    return static_cast<uint16_t>(data[0]) | static_cast<uint16_t>(data[1]) << 8;
+}
+
+uint32_t ReadLe32(const uint8_t* data) {
+    return static_cast<uint32_t>(ReadLe16(data)) | static_cast<uint32_t>(ReadLe16(data + 2)) << 16;
+}
+
+struct WavInfo {
+    uint16_t channels = 0;
+    uint32_t pcm_bytes = 0;
+    long pcm_offset = 0;
+};
+
+bool ReadWavInfo(FILE* file, WavInfo& info) {
+    if (std::fseek(file, 0, SEEK_END) != 0) {
+        return false;
+    }
+    const long file_size = std::ftell(file);
+    std::array<uint8_t, 12> riff{};
+    if (file_size < static_cast<long>(riff.size()) || std::fseek(file, 0, SEEK_SET) != 0 ||
+        std::fread(riff.data(), 1, riff.size(), file) != riff.size() ||
+        std::memcmp(riff.data(), "RIFF", 4) != 0 || std::memcmp(riff.data() + 8, "WAVE", 4) != 0 ||
+        uint64_t{ReadLe32(riff.data() + 4)} + 8 != static_cast<uint64_t>(file_size)) {
+        return false;
+    }
+
+    // The recorder writes two chunks. Bound scanning of arbitrary TF files.
+    constexpr unsigned kMaxChunks = 64;
+    long offset = riff.size();
+    for (unsigned count = 0; offset < file_size && count < kMaxChunks; ++count) {
+        std::array<uint8_t, 8> header{};
+        if (file_size - offset < static_cast<long>(header.size()) ||
+            std::fseek(file, offset, SEEK_SET) != 0 ||
+            std::fread(header.data(), 1, header.size(), file) != header.size()) {
+            return false;
+        }
+        offset += header.size();
+        const uint32_t length = ReadLe32(header.data() + 4);
+        const uint64_t padded = uint64_t{length} + (length & 1U);
+        if (padded > static_cast<uint64_t>(file_size - offset)) {
+            return false;
+        }
+        if (std::memcmp(header.data(), "fmt ", 4) == 0) {
+            std::array<uint8_t, 16> format{};
+            if (info.channels != 0 || length < format.size() ||
+                std::fread(format.data(), 1, format.size(), file) != format.size()) {
+                return false;
+            }
+            const auto channels = ReadLe16(format.data() + 2);
+            const auto frame_bytes = channels * sizeof(int16_t);
+            if (ReadLe16(format.data()) != 1 || (channels != 1 && channels != 2) ||
+                ReadLe32(format.data() + 4) != kRecordingRate ||
+                ReadLe32(format.data() + 8) != kRecordingRate * frame_bytes ||
+                ReadLe16(format.data() + 12) != frame_bytes || ReadLe16(format.data() + 14) != 16) {
+                return false;
+            }
+            info.channels = channels;
+        } else if (std::memcmp(header.data(), "data", 4) == 0) {
+            if (info.pcm_offset != 0 || length == 0) {
+                return false;
+            }
+            info.pcm_offset = offset;
+            info.pcm_bytes = length;
+        }
+        offset += static_cast<long>(padded);
+    }
+    return offset == file_size && info.channels != 0 && info.pcm_bytes != 0 &&
+           info.pcm_bytes % (info.channels * sizeof(int16_t)) == 0 &&
+           std::fseek(file, info.pcm_offset, SEEK_SET) == 0;
+}
+
+uint32_t RecordingFramesToMs(uint32_t frames) {
+    constexpr uint32_t kFramesPerMs = kRecordingRate / 1000;
+    return (frames + kFramesPerMs - 1) / kFramesPerMs;
+}
 }  // namespace
 
-bool HiYaKaTfPlayer::Start(const std::string& path) { return !path.empty() && StartSource(path); }
+bool HiYaKaTfPlayer::Start(const std::string& path) {
+    return !path.empty() && StartSource(Source::Ogg, path);
+}
 
-bool HiYaKaTfPlayer::StartDemo() { return StartSource({}); }
+bool HiYaKaTfPlayer::StartDemo() { return StartSource(Source::Demo, {}); }
 
-bool HiYaKaTfPlayer::StartSource(const std::string& path) {
+bool HiYaKaTfPlayer::StartRecording(const std::string& path) {
+    return !path.empty() && StartSource(Source::Recording, path);
+}
+
+bool HiYaKaTfPlayer::StartSource(Source source, const std::string& path) {
     if (active_.exchange(true)) {
         return false;
     }
     path_ = path;
+    source_ = source;
     stop_ = false;
     elapsed_ms_ = 0;
     duration_ms_ = 0;
@@ -108,21 +195,20 @@ void HiYaKaTfPlayer::Play() {
 
 HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
     auto& audio = Application::GetInstance().GetAudioService();
-    const bool demo = path_.empty();
+    const bool demo = source_ == Source::Demo;
     std::unique_ptr<FILE, decltype(&std::fclose)> file(
         demo ? nullptr : std::fopen(path_.c_str(), "rb"), &std::fclose);
     if (!demo && !file) {
         return State::Failed;
     }
 
-    const auto update_position = [&]() {
-        uint32_t position;
-        if (stop_ || !audio.GetLocalPlaybackPosition(playback_id_, position)) {
-            return false;
+    if (source_ == Source::Recording) {
+        if (!QueueRecording(file.get())) {
+            return State::Failed;
         }
-        elapsed_ms_ = position;
-        return true;
-    };
+        file.reset();
+        return WaitForPlaybackEnd();
+    }
 
     auto demux = std::make_unique<OggDemuxer>();
     uint32_t queued_ms = 0;
@@ -139,7 +225,7 @@ HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
         packet->media_position_ms = queued_ms + static_cast<uint32_t>(duration);
         packet->payload.assign(bytes, bytes + size);
         using Push = AudioService::LocalPlaybackPush;
-        while (update_position()) {
+        while (UpdatePlaybackPosition()) {
             const auto result = audio.PushLocalPlaybackPacket(playback_id_, packet);
             if (result == Push::Queued) {
                 queued_ms += static_cast<uint32_t>(duration);
@@ -154,7 +240,7 @@ HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
     });
     std::array<uint8_t, 1024> buffer{};
     const auto* demo_cursor = kDemoStart;
-    while (valid && !demux->HasError() && update_position()) {
+    while (valid && !demux->HasError() && UpdatePlaybackPosition()) {
         if (state_ == State::Paused) {
             vTaskDelay(1);
             continue;
@@ -179,8 +265,73 @@ HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
     duration_ms_ = queued_ms;
     // Release the TF file before waiting for the final PCM block or a paused player.
     file.reset();
-    while (update_position()) {
-        if (elapsed_ms() == queued_ms) {
+    return WaitForPlaybackEnd();
+}
+
+bool HiYaKaTfPlayer::QueueRecording(FILE* file) {
+    WavInfo info;
+    if (!ReadWavInfo(file, info)) {
+        return false;
+    }
+    const auto frame_bytes = info.channels * sizeof(int16_t);
+    const uint32_t total_frames = info.pcm_bytes / frame_bytes;
+    duration_ms_ = RecordingFramesToMs(total_frames);
+
+    constexpr uint32_t kBlockFrames = kRecordingRate / 50;
+    std::array<uint8_t, kBlockFrames * 2 * sizeof(int16_t)> bytes{};
+    auto& audio = Application::GetInstance().GetAudioService();
+    uint32_t queued_frames = 0;
+    while (queued_frames < total_frames && UpdatePlaybackPosition()) {
+        if (state_ == State::Paused) {
+            vTaskDelay(1);
+            continue;
+        }
+        const auto frames = std::min(kBlockFrames, total_frames - queued_frames);
+        if (std::fread(bytes.data(), frame_bytes, frames, file) != frames) {
+            return false;
+        }
+
+        std::vector<int16_t> pcm(frames);
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            const auto* sample = bytes.data() + frame * frame_bytes;
+            const int32_t left = static_cast<int16_t>(ReadLe16(sample));
+            pcm[frame] =
+                info.channels == 1
+                    ? left
+                    : (left + static_cast<int16_t>(ReadLe16(sample + sizeof(int16_t)))) / 2;
+        }
+
+        using Push = AudioService::LocalPlaybackPush;
+        const auto position_ms = RecordingFramesToMs(queued_frames + frames);
+        while (UpdatePlaybackPosition()) {
+            const auto result =
+                audio.PushLocalPlaybackPcm(playback_id_, kRecordingRate, position_ms, pcm);
+            if (result == Push::Queued) {
+                queued_frames += frames;
+                break;
+            }
+            if (result == Push::Closed) {
+                return false;
+            }
+            vTaskDelay(1);
+        }
+    }
+    return queued_frames == total_frames;
+}
+
+bool HiYaKaTfPlayer::UpdatePlaybackPosition() {
+    auto& audio = Application::GetInstance().GetAudioService();
+    uint32_t position;
+    if (stop_ || !audio.GetLocalPlaybackPosition(playback_id_, position)) {
+        return false;
+    }
+    elapsed_ms_ = position;
+    return true;
+}
+
+HiYaKaTfPlayer::State HiYaKaTfPlayer::WaitForPlaybackEnd() {
+    while (UpdatePlaybackPosition()) {
+        if (elapsed_ms() == duration_ms()) {
             return State::Finished;
         }
         vTaskDelay(1);

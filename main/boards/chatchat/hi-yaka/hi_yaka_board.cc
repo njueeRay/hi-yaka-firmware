@@ -421,7 +421,10 @@ class HiYaKaBoard : public WifiBoard {
     std::atomic<bool> launcher_tick_queued_{false};
     bool launcher_active_ = false;
     bool launcher_gyro_ = false;
-    bool launcher_provisioning_visible_ = false;
+    enum class LauncherProvisioning { Idle, Starting, StartingInBackground, Visible, Background };
+    LauncherProvisioning launcher_provisioning_ = LauncherProvisioning::Idle;
+    int64_t launcher_provision_requested_at_ = 0;
+    bool launcher_provisioning_failed_ = false;
     bool launcher_music_from_storage_ = false;
     bool launcher_recorder_from_storage_ = false;
     unsigned launcher_selection_ = 0;
@@ -437,8 +440,26 @@ class HiYaKaBoard : public WifiBoard {
     int64_t launcher_record_started_us_ = 0;
     uint32_t launcher_saved_record_ms_ = 0;
     std::string launcher_record_file_;
+    static constexpr char kUserRecordDirectory[] = "/sdcard/recordings";
+    enum class RecorderView : uint8_t { Menu, Take, Library };
+    struct RecordingList {
+        std::array<std::string, 3> names;
+        size_t offset = 0;
+        size_t count = 0;
+        bool more = false;
+        bool readable = false;
+    };
+    RecorderView launcher_recorder_view_ = RecorderView::Menu;
+    RecordingList launcher_recordings_;
+    std::atomic<size_t> launcher_requested_record_offset_{0};
+    std::string launcher_playing_record_;
     std::string launcher_last_key_;
-    enum LauncherIo : uint32_t { kListTracks = 1, kReadSpace = 2, kReadMotion = 4 };
+    enum LauncherIo : uint32_t {
+        kListTracks = 1,
+        kReadSpace = 2,
+        kReadMotion = 4,
+        kListRecordings = 8,
+    };
     TaskHandle_t launcher_io_task_ = nullptr;
     uint32_t launcher_io_pending_ = 0;
     bool launcher_space_requested_ = false;
@@ -446,6 +467,7 @@ class HiYaKaBoard : public WifiBoard {
     uint64_t launcher_space_total_ = 0;
     uint64_t launcher_space_free_ = 0;
     bool launcher_motion_ok_ = false;
+    bool launcher_motion_attempted_ = false;
     HiYaKaImuSample launcher_motion_{};
 
     std::vector<std::string> ListLauncherTracks() {
@@ -486,6 +508,46 @@ class HiYaKaBoard : public WifiBoard {
         return tracks;
     }
 
+    RecordingList ListLauncherRecordings(size_t offset) {
+        RecordingList list{};
+        list.offset = offset;
+        if (!storage_ || !storage_->ready())
+            return list;
+        DIR* directory = opendir(kUserRecordDirectory);
+        if (!directory) {
+            list.readable = errno == ENOENT;
+            return list;
+        }
+        size_t skipped = 0;
+        list.readable = true;
+        while (const auto* entry = readdir(directory)) {
+            const std::string_view name(entry->d_name);
+            if (name.empty() || name.front() == '.' ||
+                (!name.ends_with(".wav") && !name.ends_with(".WAV")))
+                continue;
+            const auto path = std::string(kUserRecordDirectory) + "/" + std::string(name);
+            struct stat info{};
+            if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+                continue;
+            if (skipped < offset) {
+                ++skipped;
+                continue;
+            }
+            if (list.count == list.names.size()) {
+                list.more = true;
+                break;
+            }
+            list.names[list.count++] = name;
+        }
+        closedir(directory);
+        return list;
+    }
+
+    void RequestRecordingList(size_t offset) {
+        launcher_requested_record_offset_.store(offset);
+        RequestLauncherIo(kListRecordings);
+    }
+
     void RequestLauncherIo(LauncherIo request) {
         if (launcher_io_task_ == nullptr || (launcher_io_pending_ & request) != 0)
             return;
@@ -503,6 +565,22 @@ class HiYaKaBoard : public WifiBoard {
                     launcher_tracks_ = std::move(tracks);
                     launcher_track_ = 0;
                     launcher_io_pending_ &= ~kListTracks;
+                });
+            }
+            if ((requests & kListRecordings) != 0) {
+                app.Schedule([this, list = ListLauncherRecordings(
+                                        launcher_requested_record_offset_.load())]() mutable {
+                    launcher_io_pending_ &= ~kListRecordings;
+                    if (launcher_.page() == LauncherPage::Recorder &&
+                        launcher_recorder_view_ == RecorderView::Library) {
+                        const auto requested = launcher_requested_record_offset_.load();
+                        if (list.offset != requested) {
+                            RequestRecordingList(requested);
+                            return;
+                        }
+                        launcher_recordings_ = std::move(list);
+                        launcher_selection_ = 0;
+                    }
                 });
             }
             if ((requests & kReadSpace) != 0) {
@@ -529,6 +607,7 @@ class HiYaKaBoard : public WifiBoard {
                                 qmi8658a_->ReadSample(&sample, 25) == ESP_OK;
                 app.Schedule([this, ok, sample]() {
                     launcher_motion_ok_ = ok;
+                    launcher_motion_attempted_ = true;
                     launcher_motion_ = sample;
                     launcher_io_pending_ &= ~kReadMotion;
                 });
@@ -548,6 +627,7 @@ class HiYaKaBoard : public WifiBoard {
         launcher_detail_ = -1;
         launcher_space_requested_ = false;
         launcher_motion_ok_ = false;
+        launcher_motion_attempted_ = false;
         if (page == LauncherPage::Music) {
             launcher_music_from_storage_ = previous == LauncherPage::Storage;
             if (!player_.active()) {
@@ -562,8 +642,10 @@ class HiYaKaBoard : public WifiBoard {
             launcher_nfc_pages_.clear();
             launcher_nfc_page_ = 0;
         }
-        if (page == LauncherPage::Recorder)
+        if (page == LauncherPage::Recorder) {
             launcher_recorder_from_storage_ = previous == LauncherPage::Storage;
+            launcher_recorder_view_ = RecorderView::Menu;
+        }
     }
 
     void SetLauncherNfcResult(std::string heading, std::string_view content = {}) {
@@ -599,7 +681,9 @@ class HiYaKaBoard : public WifiBoard {
     }
 
     void ShowLauncherNfc() {
-        if (launcher_nfc_confirming_) {
+        if (nfc_scan_running_ && nfc_scan_cancelled_) {
+            launcher_.ShowDetail("正在结束 NFC 操作", "释放后可重新读卡", "B 返回");
+        } else if (launcher_nfc_confirming_) {
             launcher_.ShowDetail("写入 HiYaKa", "只写可写的空白 NDEF 标签", "A 确认    B 取消");
         } else if (launcher_detail_ < 0) {
             launcher_.ShowList({"读取标签", "写入标签", "模拟标签"}, launcher_selection_,
@@ -659,20 +743,23 @@ class HiYaKaBoard : public WifiBoard {
         return path.substr(path.find_last_of('/') + 1);
     }
 
+    void ShowLauncherPlayback(const std::string& name) {
+        const auto duration = player_.duration_ms();
+        const auto elapsed = player_.elapsed_ms();
+        auto timing = FormatPlaybackTime(elapsed);
+        if (duration > 0)
+            timing += " / " + FormatPlaybackTime(duration);
+        const bool paused = player_.state() == HiYaKaTfPlayer::State::Paused;
+        const auto progress =
+            duration > 0 ? static_cast<int>(uint64_t{elapsed} * 100 / duration) : -1;
+        launcher_.ShowDetail(name, (paused ? "已暂停  " : "播放中  ") + timing,
+                             paused ? "A 继续    B 停止" : "A 暂停    B 停止", progress);
+    }
+
     void ShowLauncherMusic(bool card) {
         const auto state = player_.state();
         if (player_.active()) {
-            const auto duration = player_.duration_ms();
-            const auto elapsed = player_.elapsed_ms();
-            auto timing = FormatPlaybackTime(elapsed);
-            if (duration > 0)
-                timing += " / " + FormatPlaybackTime(duration);
-            const bool paused = state == HiYaKaTfPlayer::State::Paused;
-            const auto progress =
-                duration > 0 ? static_cast<int>(uint64_t{elapsed} * 100 / duration) : -1;
-            launcher_.ShowDetail(LauncherTrackName(launcher_track_),
-                                 (paused ? "已暂停  " : "播放中  ") + timing,
-                                 paused ? "A 继续    B 停止" : "A 暂停    B 停止", progress);
+            ShowLauncherPlayback(LauncherTrackName(launcher_track_));
             return;
         }
         const auto start = (launcher_track_ / 3) * 3;
@@ -680,13 +767,154 @@ class HiYaKaBoard : public WifiBoard {
         for (std::size_t i = 0; i < rows.size() && start + i <= launcher_tracks_.size(); ++i)
             rows[i] = LauncherTrackName(start + i);
         const char* footer = "上下选曲    A 播放    B 返回";
-        if (state == HiYaKaTfPlayer::State::Failed)
+        if (lab_record_active_.load())
+            footer = "录音结束后可播放    B 返回";
+        else if (state == HiYaKaTfPlayer::State::Failed)
             footer = "播放失败    A 重试    B 返回";
         else if (launcher_tracks_.empty())
             footer = !card                                       ? "无 TF 卡    A 试听    B 返回"
                      : (launcher_io_pending_ & kListTracks) != 0 ? "正在读取 TF    A 试听"
                                                                  : "TF 无曲目    A 试听    B 返回";
         launcher_.ShowList(rows, launcher_track_ - start, footer);
+    }
+
+    void ShowLauncherRecorder(bool card) {
+        constexpr const char* kBack = "B 返回";
+        if (player_.active() && !launcher_playing_record_.empty()) {
+            ShowLauncherPlayback(launcher_playing_record_);
+            return;
+        }
+        if (launcher_recording_) {
+            const bool saving = lab_record_stop_requested_.load();
+            const auto elapsed =
+                static_cast<uint32_t>((esp_timer_get_time() - launcher_record_started_us_) / 1000);
+            launcher_.ShowDetail(saving ? "正在保存" : "正在录音", FormatPlaybackTime(elapsed),
+                                 saving ? "请等待保存结果" : "A 或 B 停止并保存");
+            return;
+        }
+        if (!card) {
+            launcher_.ShowDetail("TF 卡未挂载", "关机插卡后重新启动", kBack);
+            return;
+        }
+        if (launcher_recorder_view_ == RecorderView::Menu) {
+            launcher_.ShowList({"开始录音", "录音文件", ""}, launcher_selection_,
+                               "上下选择    A 打开    B 返回");
+            return;
+        }
+        if (launcher_recorder_view_ == RecorderView::Library) {
+            if ((launcher_io_pending_ & kListRecordings) != 0) {
+                launcher_.ShowDetail("正在读取录音文件", "", kBack);
+            } else if (!launcher_recordings_.readable) {
+                launcher_.ShowDetail("无法读取录音目录", "请检查 TF 卡", "A 重试    B 返回");
+            } else if (launcher_recordings_.count == 0) {
+                launcher_.ShowDetail("本页没有录音", "",
+                                     launcher_recordings_.offset > 0 ? "左翻页    A 重读    B 返回"
+                                                                     : "A 重读    B 返回");
+            } else {
+                const bool failed =
+                    player_.state() == HiYaKaTfPlayer::State::Failed &&
+                    launcher_playing_record_ == launcher_recordings_.names[launcher_selection_];
+                launcher_.ShowList(launcher_recordings_.names, launcher_selection_,
+                                   failed ? "无法播放    A 重试    B 返回"
+                                   : launcher_recordings_.more || launcher_recordings_.offset > 0
+                                       ? "左右翻页    上下选择    A 播放"
+                                       : "上下选择    A 播放    B 返回");
+            }
+            return;
+        }
+        if (launcher_record_error_) {
+            launcher_.ShowDetail("录音失败", launcher_record_error_, "A 重试    B 返回");
+        } else if (!launcher_record_file_.empty()) {
+            const bool failed = player_.state() == HiYaKaTfPlayer::State::Failed &&
+                                launcher_playing_record_ == launcher_record_file_;
+            launcher_.ShowDetail(
+                failed ? "录音已保存，试听失败" : "已保存到 TF 卡",
+                launcher_record_file_ + "  " + FormatPlaybackTime(launcher_saved_record_ms_),
+                "A 试听    B 返回");
+        } else if ((launcher_io_pending_ & kReadSpace) != 0) {
+            launcher_.ShowDetail("TF 正在统计容量", "统计完成后可录音", kBack);
+        } else if (lab_record_active_.load()) {
+            launcher_.ShowDetail("麦克风正在使用", "", kBack);
+        } else {
+            launcher_.ShowDetail("录制双声道 WAV", "录音保存在 TF 卡", "A 开始    B 返回");
+        }
+    }
+
+    bool HandleLauncherRecorderKey(hi_yaka::PhysicalKey key) {
+        using K = hi_yaka::PhysicalKey;
+        if (player_.active()) {
+            if (key == K::kConfirm)
+                player_.TogglePause();
+            else if (key == K::kBack)
+                player_.Stop();
+            return true;
+        }
+        if (launcher_recording_) {
+            if (key == K::kConfirm || key == K::kBack)
+                lab_record_stop_requested_.store(true);
+            return true;
+        }
+        if (key == K::kBack) {
+            if (launcher_recorder_view_ == RecorderView::Menu)
+                return false;
+            launcher_selection_ = launcher_recorder_view_ == RecorderView::Library ? 1 : 0;
+            launcher_recorder_view_ = RecorderView::Menu;
+            return true;
+        }
+        if (!storage_ || !storage_->ready())
+            return true;
+        if (launcher_recorder_view_ == RecorderView::Menu) {
+            if (key == K::kUp || key == K::kDown)
+                launcher_selection_ = key == K::kDown ? 1 : 0;
+            if (key == K::kConfirm) {
+                launcher_playing_record_.clear();
+                if (launcher_selection_ == 1) {
+                    launcher_recorder_view_ = RecorderView::Library;
+                    RequestRecordingList(0);
+                } else {
+                    launcher_recorder_view_ = RecorderView::Take;
+                    launcher_record_error_ = nullptr;
+                    launcher_record_file_.clear();
+                    if (!lab_record_active_.load() && (launcher_io_pending_ & kReadSpace) == 0)
+                        ToggleLabRecording(false, false, true);
+                }
+            }
+            return true;
+        }
+        if (launcher_recorder_view_ == RecorderView::Library) {
+            if ((launcher_io_pending_ & kListRecordings) != 0)
+                return true;
+            const auto& list = launcher_recordings_;
+            if (key == K::kLeft && list.offset > 0)
+                RequestRecordingList(list.offset - list.names.size());
+            else if (key == K::kRight && list.more)
+                RequestRecordingList(list.offset + list.names.size());
+            else if (key == K::kUp && launcher_selection_ > 0)
+                --launcher_selection_;
+            else if (key == K::kDown && launcher_selection_ + 1 < list.count)
+                ++launcher_selection_;
+            else if (key == K::kConfirm) {
+                if (list.count > 0)
+                    PlayLauncherRecording(list.names[launcher_selection_]);
+                else
+                    RequestRecordingList(list.offset);
+            }
+            return true;
+        }
+        if (key == K::kConfirm) {
+            if (!launcher_record_file_.empty())
+                PlayLauncherRecording(launcher_record_file_);
+            else if (!lab_record_active_.load() && (launcher_io_pending_ & kReadSpace) == 0)
+                ToggleLabRecording(false, false, true);
+        }
+        return true;
+    }
+
+    void PlayLauncherRecording(const std::string& name) {
+        if (lab_record_active_.load())
+            return;
+        launcher_playing_record_ = name;
+        player_.StartRecording(std::string(kUserRecordDirectory) + "/" + name);
     }
 
     void RefreshLauncher() {
@@ -723,10 +951,27 @@ class HiYaKaBoard : public WifiBoard {
         DisplayLockGuard lock(display_.get());
         if (!lock)
             return;
-        if (state != kDeviceStateWifiConfiguring)
-            launcher_provisioning_visible_ = false;
-        launcher_.SetHidden(launcher_provisioning_visible_ || page == Page::Voice ||
-                            state == kDeviceStateUpgrading || state == kDeviceStateFatalError);
+        const bool access_point = IsInWifiConfigMode();
+        const bool starting_ap =
+            launcher_provisioning_ == LauncherProvisioning::Starting ||
+            launcher_provisioning_ == LauncherProvisioning::StartingInBackground;
+        if (access_point) {
+            if (launcher_provisioning_ == LauncherProvisioning::Idle ||
+                launcher_provisioning_ == LauncherProvisioning::Starting)
+                launcher_provisioning_ = LauncherProvisioning::Visible;
+            if (launcher_provisioning_ == LauncherProvisioning::StartingInBackground)
+                launcher_provisioning_ = LauncherProvisioning::Background;
+        } else if (starting_ap) {
+            if (esp_timer_get_time() - launcher_provision_requested_at_ > 3000000) {
+                launcher_provisioning_ = LauncherProvisioning::Idle;
+                launcher_provisioning_failed_ = true;
+            }
+        } else {
+            launcher_provisioning_ = LauncherProvisioning::Idle;
+        }
+        launcher_.SetHidden(launcher_provisioning_ == LauncherProvisioning::Visible ||
+                            page == Page::Voice || state == kDeviceStateUpgrading ||
+                            state == kDeviceStateFatalError);
         if (page == Page::Voice)
             return;
         launcher_.ShowStatus(online, card, battery);
@@ -742,7 +987,7 @@ class HiYaKaBoard : public WifiBoard {
                 break;
             case Page::Storage:
                 if (!card)
-                    launcher_.ShowDetail("TF 卡未挂载", "请检查卡是否插入", kBack);
+                    launcher_.ShowDetail("TF 卡未挂载", "关机插卡后重新启动", kBack);
                 else if (launcher_detail_ == 2) {
                     const auto physical = storage_->CardCapacityBytes();
                     const auto total = launcher_space_ok_ ? launcher_space_total_ : physical;
@@ -760,50 +1005,46 @@ class HiYaKaBoard : public WifiBoard {
                                        "A 打开    B 返回");
                 break;
             case Page::Recorder:
-                if (launcher_recording_) {
-                    const bool saving = lab_record_stop_requested_.load();
-                    const auto elapsed = static_cast<uint32_t>(
-                        (esp_timer_get_time() - launcher_record_started_us_) / 1000);
-                    launcher_.ShowDetail(saving ? "正在保存" : "正在录音",
-                                         FormatPlaybackTime(elapsed),
-                                         saving ? kBack : "A 停止并保存    B 返回");
-                } else if (!card) {
-                    launcher_.ShowDetail("TF 卡未挂载", "录音需要 TF 卡", kBack);
-                } else if ((launcher_io_pending_ & kReadSpace) != 0) {
-                    launcher_.ShowDetail("TF 正在统计容量", "统计完成后可录音", kBack);
-                } else if (lab_record_active_.load()) {
-                    launcher_.ShowDetail("麦克风正在使用", "", kBack);
-                } else {
-                    launcher_.ShowDetail(launcher_record_error_          ? "录音失败"
-                                         : launcher_record_file_.empty() ? "录制 WAV"
-                                                                         : "已保存到 TF 卡",
-                                         launcher_record_error_ ? launcher_record_error_
-                                         : launcher_record_file_.empty()
-                                             ? "目录 recordings"
-                                             : launcher_record_file_ + "  " +
-                                                   FormatPlaybackTime(launcher_saved_record_ms_),
-                                         "A 开始录音    B 返回");
-                }
+                ShowLauncherRecorder(card);
                 break;
             case Page::Motion:
                 if (launcher_motion_ok_ && !imu_monitoring_.load())
                     launcher_.ShowMotion(launcher_motion_.acceleration_g,
                                          launcher_motion_.angular_rate_dps, launcher_gyro_);
+                else if (imu_monitoring_.load())
+                    launcher_.ShowDetail("正在执行姿态自检", "自检完成后恢复读数", kBack);
+                else if (!qmi8658a_)
+                    launcher_.ShowDetail("姿态传感器不可用", "", kBack);
+                else if (launcher_motion_attempted_)
+                    launcher_.ShowDetail("姿态读取失败", "正在自动重试", kBack);
                 else
-                    launcher_.ShowDetail("姿态数据暂不可用", "", "A 切换读数    B 返回");
+                    launcher_.ShowDetail("正在获取姿态数据", "", kBack);
                 break;
             case Page::Nfc:
                 ShowLauncherNfc();
                 break;
             case Page::Device:
-                if (launcher_detail_ == 0)
-                    launcher_.ShowDetail("网络", online ? "已连接" : "未连接", "A 配网    B 返回");
-                else if (launcher_detail_ == 1) {
+                if (launcher_detail_ == 0) {
+                    if (!access_point && starting_ap &&
+                        launcher_provisioning_ != LauncherProvisioning::Idle)
+                        launcher_.ShowDetail("网络", "正在启动配网热点", kBack);
+                    else if (access_point)
+                        launcher_.ShowDetail("配网热点运行中", "返回不会关闭热点",
+                                             "A 查看配网    B 返回");
+                    else if (state == kDeviceStateWifiConfiguring)
+                        launcher_.ShowDetail("网络", "正在连接新网络", kBack);
+                    else
+                        launcher_.ShowDetail("网络",
+                                             launcher_provisioning_failed_ ? "配网启动失败"
+                                             : online                      ? "已连接"
+                                                                           : "未连接",
+                                             "A 配网    B 返回");
+                } else if (launcher_detail_ == 1) {
                     char value[40];
                     std::snprintf(value, sizeof(value), "电量估计 %d%%", battery);
                     launcher_.ShowDetail("供电", battery >= 0 ? value : "电压读数暂不可用", kBack);
                 } else if (launcher_detail_ == 2)
-                    launcher_.ShowDetail("按键测试", launcher_last_key_, kBack);
+                    launcher_.ShowDetail("按键测试", launcher_last_key_, "长按 B 返回");
                 else
                     launcher_.ShowList({"网络", "供电", "按键测试"}, launcher_selection_, kDetail);
                 break;
@@ -815,11 +1056,16 @@ class HiYaKaBoard : public WifiBoard {
         using Page = LauncherPage;
         launcher_last_key_ = PhysicalKeyName(key);
         auto& app = Application::GetInstance();
-        if (launcher_provisioning_visible_ && key == K::kBack) {
-            launcher_provisioning_visible_ = false;
+        if (launcher_provisioning_ == LauncherProvisioning::Visible) {
+            if (key == K::kBack)
+                launcher_provisioning_ = LauncherProvisioning::Background;
             return;
         }
+        if (key == K::kBack && launcher_provisioning_ == LauncherProvisioning::Starting)
+            launcher_provisioning_ = LauncherProvisioning::StartingInBackground;
         const auto page = launcher_.page();
+        if (page == Page::Recorder && HandleLauncherRecorderKey(key))
+            return;
         if (key == K::kBack) {
             if (page == Page::Home) {
                 DisplayLockGuard lock(display_.get());
@@ -847,10 +1093,9 @@ class HiYaKaBoard : public WifiBoard {
                 return;
             }
             if (page == Page::Recorder) {
-                if (launcher_recording_)
-                    lab_record_stop_requested_.store(true);
                 if (launcher_recorder_from_storage_) {
                     OpenLauncherPage(Page::Storage);
+                    launcher_selection_ = 1;
                     return;
                 }
             }
@@ -900,9 +1145,13 @@ class HiYaKaBoard : public WifiBoard {
             if (app.GetDeviceState() == kDeviceStateListening)
                 app.StopListening();
             else if (app.GetDeviceState() == kDeviceStateSpeaking)
-                app.AbortSpeaking(kAbortReasonNone);
+                app.StartListening();
+            else if (!WifiManager::GetInstance().IsConnected())
+                display_->ShowNotification("尚未联网，请先配网");
             else if (app.GetDeviceState() == kDeviceStateIdle && !player_.active())
                 app.StartListening();
+            else if (app.GetDeviceState() == kDeviceStateActivating)
+                display_->ShowNotification("服务正在连接");
         } else if (page == Page::Music) {
             if (player_.active())
                 player_.TogglePause();
@@ -925,12 +1174,6 @@ class HiYaKaBoard : public WifiBoard {
                 OpenLauncherPage(Page::Recorder);
             else if (launcher_detail_ < 0)
                 launcher_detail_ = launcher_selection_;
-        } else if (page == Page::Recorder) {
-            if (launcher_recording_)
-                lab_record_stop_requested_.store(true);
-            else if (!lab_record_active_.load() && !player_.active() && storage_ &&
-                     storage_->ready() && (launcher_io_pending_ & kReadSpace) == 0)
-                ToggleLabRecording(false, false, true);
         } else if (page == Page::Motion) {
             launcher_gyro_ = !launcher_gyro_;
         } else if (page == Page::Nfc) {
@@ -943,9 +1186,20 @@ class HiYaKaBoard : public WifiBoard {
         } else if (page == Page::Device) {
             if (launcher_detail_ < 0)
                 launcher_detail_ = launcher_selection_;
-            else if (launcher_detail_ == 0) {
-                launcher_provisioning_visible_ = true;
-                EnterWifiConfigMode();
+            else if (launcher_detail_ == 0 &&
+                     launcher_provisioning_ != LauncherProvisioning::Starting &&
+                     launcher_provisioning_ != LauncherProvisioning::StartingInBackground) {
+                if (IsInWifiConfigMode()) {
+                    launcher_provisioning_ = LauncherProvisioning::Visible;
+                } else if (app.GetDeviceState() == kDeviceStateIdle ||
+                           app.GetDeviceState() == kDeviceStateStarting) {
+                    launcher_provisioning_failed_ = false;
+                    launcher_provisioning_ = LauncherProvisioning::Starting;
+                    launcher_provision_requested_at_ = esp_timer_get_time();
+                    EnterWifiConfigMode();
+                } else {
+                    display_->ShowNotification("请等待当前操作结束");
+                }
             }
         }
     }
@@ -2262,6 +2516,17 @@ private:
                              PhysicalKeyName(key),
                              gesture == hi_yaka::KeyGesture::kLongPress ? "LONG" : "PRESS");
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                    if (launcher_active_ && launcher_.page() == LauncherPage::Device &&
+                        launcher_detail_ == 2) {
+                        if (gesture == hi_yaka::KeyGesture::kPress) {
+                            launcher_last_key_ = PhysicalKeyName(key);
+                        } else if (gesture == hi_yaka::KeyGesture::kLongPress &&
+                                   key == hi_yaka::PhysicalKey::kBack) {
+                            launcher_detail_ = -1;
+                        }
+                        RefreshLauncher();
+                        return;
+                    }
                     if (launcher_active_ && gesture == hi_yaka::KeyGesture::kPress) {
                         launcher_last_key_ = PhysicalKeyName(key);
                     }

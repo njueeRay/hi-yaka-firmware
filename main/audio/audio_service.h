@@ -158,6 +158,9 @@ public:
     uint32_t OpenLocalPlayback();
     LocalPlaybackPush PushLocalPlaybackPacket(uint32_t id,
                                               std::unique_ptr<AudioStreamPacket>& packet);
+    // Accepts mono PCM at the codec output rate; moves samples only when queued.
+    LocalPlaybackPush PushLocalPlaybackPcm(uint32_t id, int sample_rate, uint32_t position_ms,
+                                           std::vector<int16_t>& samples);
     bool GetLocalPlaybackPosition(uint32_t id, uint32_t& position_ms);
     void SetLocalPlaybackPaused(uint32_t id, bool paused);
     void CloseLocalPlayback(uint32_t id);

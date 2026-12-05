@@ -715,6 +715,29 @@ AudioService::LocalPlaybackPush AudioService::PushLocalPlaybackPacket(
     return LocalPlaybackPush::Queued;
 }
 
+AudioService::LocalPlaybackPush AudioService::PushLocalPlaybackPcm(uint32_t id, int sample_rate,
+                                                                   uint32_t position_ms,
+                                                                   std::vector<int16_t>& samples) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (id == 0 || id != local_playback_.id || local_playback_.failed || samples.empty() ||
+        sample_rate != codec_->output_sample_rate()) {
+        return LocalPlaybackPush::Closed;
+    }
+    if (local_playback_.paused || audio_playback_queue_.full() || decode_in_flight_ ||
+        !audio_decode_queue_.empty() || !local_decode_queue_.empty()) {
+        return LocalPlaybackPush::WouldBlock;
+    }
+    AudioTask task{};
+    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+    task.pcm = std::move(samples);
+    task.local_playback_id = id;
+    task.media_position_ms = position_ms;
+    playback_drained_notified_ = false;
+    audio_playback_queue_.push_back(std::move(task));
+    audio_queue_cv_.notify_all();
+    return LocalPlaybackPush::Queued;
+}
+
 bool AudioService::GetLocalPlaybackPosition(uint32_t id, uint32_t& position_ms) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     if (id == 0 || id != local_playback_.id) {

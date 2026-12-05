@@ -859,14 +859,16 @@ void Application::CloseLauncherVoiceSession() {
     if (!voice_activation_complete_) {
         return;
     }
-    if (GetDeviceState() == kDeviceStateSpeaking)
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateSpeaking)
         AbortSpeaking(kAbortReasonNone);
+    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+        state == kDeviceStateSpeaking)
+        SetDeviceState(kDeviceStateIdle);
+    if (state == kDeviceStateSpeaking)
+        audio_service_.ResetDecoder();
     if (protocol_ && protocol_->IsAudioChannelOpened())
         protocol_->CloseAudioChannel();
-    if (GetDeviceState() == kDeviceStateConnecting || GetDeviceState() == kDeviceStateListening ||
-        GetDeviceState() == kDeviceStateSpeaking) {
-        SetDeviceState(kDeviceStateIdle);
-    }
 }
 #endif
 

@@ -336,13 +336,13 @@ void HiYaKaLauncher::Render() {
     footer_ = Label(root_, "", 5, 146, 310, LV_TEXT_ALIGN_CENTER, text_font);
     rows_.fill(nullptr);
     if (page_ == Page::Storage || page_ == Page::Device || page_ == Page::Music ||
-        page_ == Page::Nfc) {
+        page_ == Page::Nfc || page_ == Page::Recorder) {
         const char* const* row_icons = page_ == Page::Storage ? kStorageIcons : kDeviceIcons;
         for (unsigned i = 0; i < rows_.size(); ++i) {
             rows_[i] = Box(root_, 8, 31 + 37 * i, 304, 32, kTile, 5);
-            const char* icon = page_ == Page::Music ? LV_SYMBOL_AUDIO
-                               : page_ == Page::Nfc ? LV_SYMBOL_LIST
-                                                    : row_icons[i];
+            const char* icon = (page_ == Page::Music || page_ == Page::Recorder) ? LV_SYMBOL_AUDIO
+                               : page_ == Page::Nfc                              ? LV_SYMBOL_LIST
+                                                                                 : row_icons[i];
             Label(rows_[i], icon, 9, 7, 27, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
             row_labels_[i] = Label(rows_[i], "", 46, 3, 218, LV_TEXT_ALIGN_LEFT, text_font);
             Label(rows_[i], LV_SYMBOL_RIGHT, 269, 7, 25, LV_TEXT_ALIGN_CENTER, LV_FONT_DEFAULT);
@@ -429,6 +429,12 @@ void HiYaKaLauncher::ShowDetail(const std::string& heading, const std::string& d
         lv_obj_set_y(detail_, wrap ? 63 : 99);
         lv_obj_set_height(detail_, wrap ? 76 : LV_SIZE_CONTENT);
         lv_label_set_long_mode(detail_, wrap ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+    }
+    if (page_ == Page::Recorder) {
+        const bool playing = progress >= 0;
+        lv_obj_set_y(title_, playing ? 45 : 69);
+        lv_obj_set_y(detail_, playing ? 105 : 99);
+        Visible(illustration_, !playing);
     }
     if (page_ == Page::Motion) {
         for (auto* card : axis_cards_)
