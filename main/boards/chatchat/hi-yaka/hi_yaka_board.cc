@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -238,7 +239,8 @@ public:
             std::lock_guard<std::mutex> lock(input_tap_mutex_);
             if (input_tap_ != nullptr)
                 return false;
-            constexpr size_t kBufferMs = 120;
+            // Absorb bounded SD write stalls without blocking the I2S producer.
+            constexpr size_t kBufferMs = 480;
             const size_t bytes =
                 input_sample_rate() * input_channels() * sizeof(int16_t) * kBufferMs / 1000;
             input_tap_ = xStreamBufferCreate(bytes, 1);
@@ -250,19 +252,21 @@ public:
         return true;
     }
 
-    bool ReadInputTap(std::vector<int16_t>& data) {
-        if (input_tap_overflow_)
-            return false;
+    enum class TapRead { Ok, Timeout, Overflow };
+
+    TapRead ReadInputTap(std::vector<int16_t>& data) {
         auto* dest = reinterpret_cast<uint8_t*>(data.data());
         const size_t bytes = data.size() * sizeof(int16_t);
-        const int64_t deadline = esp_timer_get_time() + 250000;
+        const int64_t deadline = esp_timer_get_time() + 500000;
         for (size_t offset = 0; offset < bytes;) {
-            if (input_tap_overflow_ || esp_timer_get_time() >= deadline)
-                return false;
+            if (input_tap_overflow_)
+                return TapRead::Overflow;
+            if (esp_timer_get_time() >= deadline)
+                return TapRead::Timeout;
             offset +=
                 xStreamBufferReceive(input_tap_, dest + offset, bytes - offset, pdMS_TO_TICKS(30));
         }
-        return !input_tap_overflow_;
+        return input_tap_overflow_ ? TapRead::Overflow : TapRead::Ok;
     }
 
     bool StopInputTap() {
@@ -279,6 +283,7 @@ public:
         std::lock_guard<std::mutex> lock(output_mutex_);
 #endif
         BoxAudioCodec::OutputData(data);
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
         if (capture_complete_ || data.empty()) {
             return;
         }
@@ -301,6 +306,7 @@ public:
             writer_.Close();
             capture_complete_ = true;
         }
+#endif
     }
 
     void EnableOutput(bool enable) override {
@@ -308,10 +314,12 @@ public:
         std::lock_guard<std::mutex> lock(output_mutex_);
 #endif
         BoxAudioCodec::EnableOutput(enable);
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
         if (!enable && writer_.open()) {
             writer_.Close();
             capture_complete_ = true;
         }
+#endif
     }
 
 #if CONFIG_HI_YAKA_FIRST_ARTICLE
@@ -377,9 +385,11 @@ private:
     StreamBufferHandle_t input_tap_ = nullptr;
     std::atomic<bool> input_tap_overflow_{false};
 #endif
+#if !CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
     HiYaKaWavWriter writer_;
     bool capture_attempted_ = false;
     bool capture_complete_ = false;
+#endif
 };
 #endif
 
@@ -409,8 +419,9 @@ class HiYaKaBoard : public WifiBoard {
     bool launcher_nfc_confirming_ = false;
     std::vector<std::string> launcher_nfc_pages_;
     bool launcher_recording_ = false;
-    bool launcher_record_failed_ = false;
+    const char* launcher_record_error_ = nullptr;
     int64_t launcher_record_started_us_ = 0;
+    uint32_t launcher_saved_record_ms_ = 0;
     std::string launcher_record_file_;
     std::string launcher_last_key_;
     enum LauncherIo : uint32_t { kListTracks = 1, kReadSpace = 2, kReadMotion = 4 };
@@ -428,25 +439,33 @@ class HiYaKaBoard : public WifiBoard {
         if (!storage_ || !storage_->ready())
             return tracks;
         const char* directories[] = {"/sdcard/music", "/sdcard"};
+        constexpr size_t kMaxTracks = 32;
         for (const char* directory : directories) {
             DIR* opened = opendir(directory);
             if (!opened)
                 continue;
-            while (const auto* entry = readdir(opened)) {
+            while (tracks.size() < kMaxTracks) {
+                const auto* entry = readdir(opened);
+                if (!entry)
+                    break;
                 std::string_view name(entry->d_name);
-                if (name.empty() || name.front() == '.' ||
-                    !(name.ends_with(".ogg") || name.ends_with(".opus")))
+                if (name.empty() || name.front() == '.')
+                    continue;
+                const auto dot = name.rfind('.');
+                if (dot == std::string_view::npos)
+                    continue;
+                auto extension = std::string(name.substr(dot));
+                for (char& ch : extension)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (extension != ".ogg" && extension != ".opus")
                     continue;
                 auto path = std::string(directory) + "/" + std::string(name);
                 struct stat info{};
-                if (stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+                if (stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode))
                     tracks.push_back(std::move(path));
-                    if (tracks.size() == 32)
-                        break;
-                }
             }
             closedir(opened);
-            if (!tracks.empty())
+            if (tracks.size() == kMaxTracks)
                 break;
         }
         std::sort(tracks.begin(), tracks.end());
@@ -475,10 +494,16 @@ class HiYaKaBoard : public WifiBoard {
             if ((requests & kReadSpace) != 0) {
                 uint64_t total = 0;
                 uint64_t free = 0;
-                const bool ok = storage_ && storage_->ready() &&
-                                esp_vfs_fat_info("/sdcard", &total, &free) == ESP_OK;
-                app.Schedule([this, ok, total, free]() {
-                    launcher_space_ok_ = ok;
+                const auto result = storage_ && storage_->ready()
+                                        ? esp_vfs_fat_info("/sdcard", &total, &free)
+                                        : ESP_ERR_INVALID_STATE;
+                const auto card_bytes = storage_ ? storage_->CardCapacityBytes() : 0;
+                ESP_LOGI(TAG,
+                         "TF filesystem capacity: result=%s card=%" PRIu64 " total=%" PRIu64
+                         " free=%" PRIu64,
+                         esp_err_to_name(result), card_bytes, total, free);
+                app.Schedule([this, result, total, free]() {
+                    launcher_space_ok_ = result == ESP_OK;
                     launcher_space_total_ = total;
                     launcher_space_free_ = free;
                     launcher_io_pending_ &= ~kReadSpace;
@@ -561,7 +586,7 @@ class HiYaKaBoard : public WifiBoard {
 
     void ShowLauncherNfc() {
         if (launcher_nfc_confirming_) {
-            launcher_.ShowDetail("写入 HiYaKa", "仅支持空白 NTAG21x", "A 确认写入    B 取消");
+            launcher_.ShowDetail("写入 HiYaKa", "只写可写的空白 NDEF 标签", "A 确认    B 取消");
         } else if (launcher_detail_ < 0) {
             launcher_.ShowList({"读取标签", "写入标签", "模拟标签"}, launcher_selection_,
                                "上下选模式    A 开始    B 返回");
@@ -601,20 +626,26 @@ class HiYaKaBoard : public WifiBoard {
         return text;
     }
 
+    static std::string FormatStorageSize(uint64_t bytes) {
+        char text[24];
+        constexpr uint64_t kMiB = 1024 * 1024;
+        const auto mib = bytes / kMiB;
+        if (mib < 1024)
+            std::snprintf(text, sizeof(text), "%" PRIu64 " MiB", mib);
+        else
+            std::snprintf(text, sizeof(text), "%" PRIu64 ".%" PRIu64 " GiB", mib / 1024,
+                          (mib % 1024) * 10 / 1024);
+        return text;
+    }
+
+    std::string LauncherTrackName(size_t index) const {
+        if (index == 0)
+            return "内置试听曲";
+        const auto& path = launcher_tracks_[index - 1];
+        return path.substr(path.find_last_of('/') + 1);
+    }
+
     void ShowLauncherMusic(bool card) {
-        constexpr const char* kBack = "B 返回";
-        if (card && (launcher_io_pending_ & kListTracks) != 0) {
-            launcher_.ShowDetail("正在读取曲目", "", kBack);
-            return;
-        }
-        if (!card || launcher_tracks_.empty()) {
-            launcher_.ShowDetail(card ? "没有可播放的曲目" : "TF 卡未挂载",
-                                 card ? "将 Ogg Opus 文件放入 music" : "", kBack);
-            return;
-        }
-        const auto basename = [](const std::string& path) {
-            return path.substr(path.find_last_of('/') + 1);
-        };
         const auto state = player_.state();
         if (player_.active()) {
             const auto duration = player_.duration_ms();
@@ -625,18 +656,23 @@ class HiYaKaBoard : public WifiBoard {
             const bool paused = state == HiYaKaTfPlayer::State::Paused;
             const auto progress =
                 duration > 0 ? static_cast<int>(uint64_t{elapsed} * 100 / duration) : -1;
-            launcher_.ShowDetail(basename(launcher_tracks_[launcher_track_]),
+            launcher_.ShowDetail(LauncherTrackName(launcher_track_),
                                  (paused ? "已暂停  " : "播放中  ") + timing,
                                  paused ? "A 继续    B 停止" : "A 暂停    B 停止", progress);
             return;
         }
         const auto start = (launcher_track_ / 3) * 3;
         std::array<std::string, 3> rows;
-        for (std::size_t i = 0; i < rows.size() && start + i < launcher_tracks_.size(); ++i)
-            rows[i] = basename(launcher_tracks_[start + i]);
-        launcher_.ShowList(rows, launcher_track_ - start,
-                           state == HiYaKaTfPlayer::State::Failed ? "播放失败    A 重试    B 返回"
-                                                                  : "上下选曲    A 播放    B 返回");
+        for (std::size_t i = 0; i < rows.size() && start + i <= launcher_tracks_.size(); ++i)
+            rows[i] = LauncherTrackName(start + i);
+        const char* footer = "上下选曲    A 播放    B 返回";
+        if (state == HiYaKaTfPlayer::State::Failed)
+            footer = "播放失败    A 重试    B 返回";
+        else if (launcher_tracks_.empty())
+            footer = !card                                       ? "无 TF 卡    A 试听    B 返回"
+                     : (launcher_io_pending_ & kListTracks) != 0 ? "正在读取 TF    A 试听"
+                                                                 : "TF 无曲目    A 试听    B 返回";
+        launcher_.ShowList(rows, launcher_track_ - start, footer);
     }
 
     void RefreshLauncher() {
@@ -663,7 +699,8 @@ class HiYaKaBoard : public WifiBoard {
         GetBatteryLevel(battery, charging, discharging);
         if (page == Page::Motion && qmi8658a_ && !imu_monitoring_.load())
             RequestLauncherIo(kReadMotion);
-        if (page == Page::Storage && launcher_detail_ == 2 && card && !launcher_space_requested_) {
+        if (page == Page::Storage && launcher_detail_ == 2 && card && !lab_record_active_.load() &&
+            !launcher_space_requested_) {
             launcher_space_requested_ = true;
             launcher_space_ok_ = false;
             RequestLauncherIo(kReadSpace);
@@ -693,15 +730,17 @@ class HiYaKaBoard : public WifiBoard {
                 if (!card)
                     launcher_.ShowDetail("TF 卡未挂载", "请检查卡是否插入", kBack);
                 else if (launcher_detail_ == 2) {
-                    char capacity[64];
-                    std::snprintf(
-                        capacity, sizeof(capacity), "%llu / %llu MiB 可用",
-                        static_cast<unsigned long long>(launcher_space_free_ / (1024 * 1024)),
-                        static_cast<unsigned long long>(launcher_space_total_ / (1024 * 1024)));
-                    const char* value = (launcher_io_pending_ & kReadSpace) != 0
-                                            ? "正在读取"
-                                            : (launcher_space_ok_ ? capacity : "读取失败");
-                    launcher_.ShowDetail("容量", value, kBack);
+                    const auto physical = storage_->CardCapacityBytes();
+                    const auto total = launcher_space_ok_ ? launcher_space_total_ : physical;
+                    std::string free_space = "可用空间读取失败";
+                    if (lab_record_active_.load())
+                        free_space = "录音结束后统计空间";
+                    else if ((launcher_io_pending_ & kReadSpace) != 0)
+                        free_space = "正在统计可用空间";
+                    else if (launcher_space_ok_)
+                        free_space = "可用 " + FormatStorageSize(launcher_space_free_);
+                    launcher_.ShowDetail("容量 " + FormatStorageSize(total), free_space,
+                                         "A 重新读取    B 返回");
                 } else
                     launcher_.ShowList({"音乐", "录音", "容量"}, launcher_selection_,
                                        "A 打开    B 返回");
@@ -716,22 +755,26 @@ class HiYaKaBoard : public WifiBoard {
                                          saving ? kBack : "A 停止并保存    B 返回");
                 } else if (!card) {
                     launcher_.ShowDetail("TF 卡未挂载", "录音需要 TF 卡", kBack);
+                } else if ((launcher_io_pending_ & kReadSpace) != 0) {
+                    launcher_.ShowDetail("TF 正在统计容量", "统计完成后可录音", kBack);
                 } else if (lab_record_active_.load()) {
                     launcher_.ShowDetail("麦克风正在使用", "", kBack);
                 } else {
-                    launcher_.ShowDetail(
-                        launcher_record_failed_         ? "录音保存失败"
-                        : launcher_record_file_.empty() ? "录制 WAV"
-                                                        : "已保存到 TF 卡",
-                        launcher_record_file_.empty() ? "目录 recordings" : launcher_record_file_,
-                        "A 开始录音    B 返回");
+                    launcher_.ShowDetail(launcher_record_error_          ? "录音失败"
+                                         : launcher_record_file_.empty() ? "录制 WAV"
+                                                                         : "已保存到 TF 卡",
+                                         launcher_record_error_ ? launcher_record_error_
+                                         : launcher_record_file_.empty()
+                                             ? "目录 recordings"
+                                             : launcher_record_file_ + "  " +
+                                                   FormatPlaybackTime(launcher_saved_record_ms_),
+                                         "A 开始录音    B 返回");
                 }
                 break;
             case Page::Motion:
                 if (launcher_motion_ok_ && !imu_monitoring_.load())
-                    launcher_.ShowMotion(launcher_gyro_ ? launcher_motion_.angular_rate_dps
-                                                        : launcher_motion_.acceleration_g,
-                                         launcher_gyro_);
+                    launcher_.ShowMotion(launcher_motion_.acceleration_g,
+                                         launcher_motion_.angular_rate_dps, launcher_gyro_);
                 else
                     launcher_.ShowDetail("姿态数据暂不可用", "", "A 切换读数    B 返回");
                 break;
@@ -831,9 +874,9 @@ class HiYaKaBoard : public WifiBoard {
             if (key == K::kDown && launcher_nfc_page_ + 1 < launcher_nfc_pages_.size())
                 ++launcher_nfc_page_;
         }
-        if (page == Page::Music && !player_.active() && !launcher_tracks_.empty() &&
+        if (page == Page::Music && !player_.active() &&
             (key == K::kUp || key == K::kDown || key == K::kLeft || key == K::kRight)) {
-            const auto count = launcher_tracks_.size();
+            const auto count = launcher_tracks_.size() + 1;
             const bool forward = key == K::kDown || key == K::kRight;
             launcher_track_ = (launcher_track_ + (forward ? 1 : count - 1)) % count;
         }
@@ -849,16 +892,20 @@ class HiYaKaBoard : public WifiBoard {
         } else if (page == Page::Music) {
             if (player_.active())
                 player_.TogglePause();
-            else if (!launcher_tracks_.empty() && !lab_record_active_.load() && storage_ &&
-                     storage_->ready()) {
+            else if (!lab_record_active_.load()) {
                 const auto state = app.GetDeviceState();
                 if (state == kDeviceStateIdle || state == kDeviceStateActivating ||
                     state == kDeviceStateWifiConfiguring) {
-                    player_.Start(launcher_tracks_[launcher_track_]);
+                    if (launcher_track_ == 0)
+                        player_.StartDemo();
+                    else if (storage_ && storage_->ready())
+                        player_.Start(launcher_tracks_[launcher_track_ - 1]);
                 }
             }
         } else if (page == Page::Storage && storage_ && storage_->ready()) {
-            if (launcher_detail_ < 0 && launcher_selection_ == 0)
+            if (launcher_detail_ == 2)
+                launcher_space_requested_ = false;
+            else if (launcher_detail_ < 0 && launcher_selection_ == 0)
                 OpenLauncherPage(Page::Music);
             else if (launcher_detail_ < 0 && launcher_selection_ == 1)
                 OpenLauncherPage(Page::Recorder);
@@ -868,7 +915,7 @@ class HiYaKaBoard : public WifiBoard {
             if (launcher_recording_)
                 lab_record_stop_requested_.store(true);
             else if (!lab_record_active_.load() && !player_.active() && storage_ &&
-                     storage_->ready())
+                     storage_->ready() && (launcher_io_pending_ & kReadSpace) == 0)
                 ToggleLabRecording(false, false, true);
         } else if (page == Page::Motion) {
             launcher_gyro_ = !launcher_gyro_;
@@ -1229,6 +1276,7 @@ private:
                 ESP_LOGI(TAG, "BRINGUP UART nfc-scan nfc-stop mic-probe mic-wav ready");
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
                 ESP_LOGI(TAG, "BRINGUP UART mic-level ready");
+                ESP_LOGI(TAG, "BRINGUP UART tf-info ready");
 #endif
                 // The default UART console VFS reads its FIFO without blocking.
                 for (;;) {
@@ -1272,6 +1320,14 @@ private:
                                 } else if (request == "mic-level") {
                                     Application::GetInstance().Schedule(
                                         [self]() { self->ToggleLabRecording(true, true); });
+                                } else if (request == "tf-info") {
+                                    Application::GetInstance().Schedule([self]() {
+                                        if (!self->lab_record_active_.load() &&
+                                            !self->player_.active())
+                                            self->RequestLauncherIo(kReadSpace);
+                                        else
+                                            ESP_LOGW(TAG, "BRINGUP TF info busy");
+                                    });
 #endif
                                 } else if (request == "mic-wav") {
                                     self->ExportLabMicWav();
@@ -1923,6 +1979,12 @@ private:
                      feedback_ != nullptr);
             return;
         }
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+        if (!meter_only && (launcher_io_pending_ & kReadSpace) != 0) {
+            ESP_LOGW(TAG, "BRINGUP microphone recording deferred while reading TF capacity");
+            return;
+        }
+#endif
 
         lab_record_stop_requested_.store(false);
         lab_record_active_.store(true);
@@ -1933,9 +1995,10 @@ private:
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
         if (from_launcher) {
             launcher_recording_ = true;
-            launcher_record_failed_ = false;
+            launcher_record_error_ = nullptr;
             launcher_record_started_us_ = esp_timer_get_time();
             launcher_record_file_.clear();
+            launcher_saved_record_ms_ = 0;
         }
 #endif
         const BaseType_t created = xTaskCreate(
@@ -1968,11 +2031,12 @@ private:
                 HiYaKaWavWriter writer;
                 const std::size_t channels = self->audio_codec_->input_channels();
                 uint64_t samples_written = 0;
+                int64_t max_write_us = 0;
                 int peak = 0;
                 std::array<int, 2> channel_peaks{};
                 std::array<uint64_t, 2> channel_squares{};
                 bool complete = false;
-                constexpr std::size_t kFramesPerChunk = 320;
+                const std::size_t frames_per_chunk = user_recording ? 640 : 320;
                 constexpr uint32_t kMaximumSeconds = 180;
                 constexpr uint32_t kProbeSeconds = 4;
                 const uint32_t maximum_seconds =
@@ -1983,6 +2047,7 @@ private:
                 const bool opened = !meter_only && path_ready &&
                                     writer.Open(path, self->audio_codec_->input_sample_rate(),
                                                 channels, probe_id != 0 || user_recording);
+                const char* failure = "无法创建录音文件";
                 if (opened || (meter_only && channels == channel_peaks.size())) {
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
                     auto* diagnostic =
@@ -2003,6 +2068,7 @@ private:
                                                (1ULL << YAKA_AUDIO_WS_GPIO) |
                                                (1ULL << YAKA_AUDIO_DIN_GPIO));
 #endif
+                    failure = capture_started ? "未取得音频样本" : "无法启动录音缓冲";
                     if (capture_started) {
                         if (meter_only) {
                             ESP_LOGI(TAG, "BRINGUP MIC level begin: channels=%u rate=%d",
@@ -2013,20 +2079,39 @@ private:
                                      static_cast<unsigned>(channels));
                         }
                     }
-                    std::vector<int16_t> samples(kFramesPerChunk * channels, 0);
+                    std::vector<int16_t> samples(frames_per_chunk * channels, 0);
                     bool read_ok = capture_started;
                     while (read_ok && !self->lab_record_stop_requested_.load() &&
                            samples_written < sample_limit) {
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
-                        const bool read = diagnostic->ReadInputTap(samples);
+                        using TapRead = HiYaKaDiagnosticAudioCodec::TapRead;
+                        const auto tap = diagnostic->ReadInputTap(samples);
+                        const bool read = tap == TapRead::Ok;
+                        if (!read) {
+                            failure = tap == TapRead::Overflow ? "录音缓冲已满" : "采样等待超时";
+                            ESP_LOGE(TAG, "BRINGUP MIC capture failure: %s",
+                                     tap == TapRead::Overflow ? "input overflow" : "input timeout");
+                        }
 #else
                         const bool read = self->audio_codec_->InputData(samples);
+                        if (!read)
+                            ESP_LOGE(TAG, "BRINGUP MIC codec read failed");
 #endif
-                        if (!read ||
-                            (!meter_only && !writer.Append(samples.data(), samples.size()))) {
-                            ESP_LOGE(TAG, "BRINGUP MIC RECORD read/write failed");
+                        if (!read) {
                             read_ok = false;
                             break;
+                        }
+                        if (!meter_only) {
+                            const auto started_at = esp_timer_get_time();
+                            const bool appended = writer.Append(samples.data(), samples.size());
+                            max_write_us =
+                                std::max(max_write_us, esp_timer_get_time() - started_at);
+                            if (!appended) {
+                                failure = "TF 卡写入失败";
+                                ESP_LOGE(TAG, "BRINGUP MIC WAV append failed");
+                                read_ok = false;
+                                break;
+                            }
                         }
                         if (meter_only) {
                             for (size_t i = 0; i < samples.size(); ++i) {
@@ -2044,8 +2129,11 @@ private:
                         samples_written += samples.size();
                     }
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
-                    if (capture_started && !diagnostic->StopInputTap())
+                    if (capture_started && !diagnostic->StopInputTap() && read_ok) {
+                        failure = "录音缓冲已满";
+                        ESP_LOGE(TAG, "BRINGUP MIC input overflow at stop");
                         read_ok = false;
+                    }
 #else
                     self->audio_codec_->EnableInput(false);
 #endif
@@ -2066,9 +2154,9 @@ private:
                     const bool closed = writer.Close();
                     ESP_LOGI(TAG,
                              "BRINGUP MIC RECORD STOP: %s samples=%llu peak=%d wav_closed=%d "
-                             "complete=%d",
+                             "complete=%d max_write_us=%" PRId64,
                              path, static_cast<unsigned long long>(samples_written), peak, closed,
-                             complete);
+                             complete, max_write_us);
                     if (probe_id != 0 && closed && complete) {
                         self->lab_last_probe_id_.store(probe_id);
                         ESP_LOGI(TAG, "BRINGUP MIC probe saved id=%08" PRIx32 " pcm_bytes=%lu",
@@ -2079,16 +2167,26 @@ private:
                             const std::string_view saved(final_path);
                             saved_file = saved.substr(saved.find_last_of('/') + 1);
                         } else {
+                            if (!closed || complete) {
+                                failure = "无法提交录音文件";
+                                ESP_LOGE(TAG, "BRINGUP MIC WAV commit failed: close=%d errno=%d",
+                                         closed, errno);
+                            }
                             std::remove(path);
                         }
                     }
                 }
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
+                const auto sample_rate = self->audio_codec_->input_sample_rate();
+                const uint32_t recorded_ms = channels > 0 && sample_rate > 0
+                                                 ? samples_written * 1000 / (channels * sample_rate)
+                                                 : 0;
                 Application::GetInstance().Schedule(
-                    [self, user_recording, file = std::move(saved_file)] {
+                    [self, user_recording, failure, recorded_ms, file = std::move(saved_file)] {
                         if (user_recording) {
                             self->launcher_record_file_ = file;
-                            self->launcher_record_failed_ = file.empty();
+                            self->launcher_record_error_ = file.empty() ? failure : nullptr;
+                            self->launcher_saved_record_ms_ = recorded_ms;
                             self->launcher_recording_ = false;
                         }
 #else
@@ -2101,13 +2199,13 @@ private:
                     });
                 vTaskDelete(nullptr);
             },
-            "hi_yaka_mic_act_b", 6144, this, 4, nullptr);
+            "hi_yaka_mic_act_b", 6144, this, 5, nullptr);
         if (created != pdPASS) {
             lab_record_active_.store(false);
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
             if (from_launcher) {
                 launcher_recording_ = false;
-                launcher_record_failed_ = true;
+                launcher_record_error_ = "无法启动录音任务";
             }
 #endif
             ESP_LOGE(TAG, "BRINGUP ACT_B microphone task creation failed");
@@ -2513,29 +2611,42 @@ public:
         HiYaKaNdefDetails details{};
         const auto status = mode == NfcMode::Write ? device.WriteNdefText(tag, kNfcSample)
                                                    : device.ReadNdef(tag, &details);
+        const auto type =
+            details.card_type.empty() ? HiYaKaPn532::DescribeTag(tag) : details.card_type;
+        char fields[44];
+        std::snprintf(fields, sizeof(fields), "ATQA %04X  SAK %02X  UID %u B", tag.atqa, tag.sak,
+                      tag.uid_length);
+        ESP_LOGI(TAG, "NFC NDEF %s: type=%s status=%u records=%u",
+                 mode == NfcMode::Write ? "write" : "read", type.c_str(),
+                 static_cast<unsigned>(status), details.record_count);
+        const auto identify = [&type, &fields](std::string reason) {
+            return std::pair{type, std::move(reason) + "\n" + fields};
+        };
         switch (status) {
             case HiYaKaNdefStatus::kOk:
                 if (mode == NfcMode::Write)
-                    return {"写入并读回成功", kNfcSample};
+                    return {type, std::string("写入并读回成功\n") + kNfcSample};
                 if (details.content_type.empty())
-                    return {details.card_type, details.content};
+                    return {type, details.content};
                 if (details.record_count > 1)
-                    return {details.card_type + "  " + std::to_string(details.record_count) + " 条",
+                    return {type + "  " + std::to_string(details.record_count) + " 条",
                             details.content};
-                return {details.card_type, details.content_type + "\n" + details.content};
+                return {type, details.content_type + "\n" + details.content};
             case HiYaKaNdefStatus::kEmpty:
-                return {"标签没有 NDEF 内容", details.card_type};
+                return identify("标签没有 NDEF 内容");
+            case HiYaKaNdefStatus::kUnformatted:
+                return identify("未格式化为公开 NDEF");
             case HiYaKaNdefStatus::kUnsupported:
-                return {mode == NfcMode::Write ? "标签类型不支持写入" : "识别到标签",
-                        details.card_type.empty() ? "暂不支持读取该类型内容" : details.card_type};
+                return identify(mode == NfcMode::Write ? "此类标签暂不支持写入"
+                                                       : "此类标签暂不支持读取内容");
             case HiYaKaNdefStatus::kReadOnly:
-                return {"标签只读", ""};
+                return identify("标签只读或写入受保护");
             case HiYaKaNdefStatus::kOccupied:
-                return {"标签已有内容", "本模式只写空白标签"};
+                return identify("标签已有内容，未写入");
             case HiYaKaNdefStatus::kTooLarge:
-                return {"内容超出容量", ""};
+                return identify("内容超出容量");
             case HiYaKaNdefStatus::kIoError:
-                return {mode == NfcMode::Write ? "写入或读回失败" : "读取失败", ""};
+                return identify(mode == NfcMode::Write ? "写入或读回失败" : "读取失败");
         }
         return {"NFC 操作失败", ""};
     }

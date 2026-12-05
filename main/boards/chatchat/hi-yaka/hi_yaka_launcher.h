@@ -25,11 +25,14 @@ public:
     void ShowList(const std::array<std::string, 3>& rows, unsigned selected, const char* footer);
     void ShowDetail(const std::string& heading, const std::string& detail, const char* footer,
                     int progress = -1, bool wrap = false);
-    void ShowMotion(const float* values, bool gyro);
+    void ShowMotion(const float* acceleration_g, const float* angular_rate_dps, bool gyro);
     void SetHidden(bool hidden);
 
 private:
     void Render();
+    void CreateMotionPreview();
+    void DrawMotionPreview();
+    void AnimateMotion();
 
     Display* display_ = nullptr;
     std::shared_ptr<LvglFont> text_font_owner_;
@@ -47,6 +50,12 @@ private:
     std::array<lv_obj_t*, 3> row_labels_{};
     std::array<lv_obj_t*, 3> axis_cards_{};
     std::array<lv_obj_t*, 3> axis_values_{};
+    std::array<lv_obj_t*, 12> motion_edges_{};
+    std::array<std::array<lv_point_precise_t, 2>, 12> motion_points_{};
+    std::array<float, 3> motion_gravity_{0.f, 0.f, 1.f};
+    std::array<float, 4> motion_rotation_{1.f, 0.f, 0.f, 0.f};
+    lv_timer_t* motion_timer_ = nullptr;
+    bool motion_gravity_valid_ = false;
     Page page_ = Page::Home;
     unsigned focus_ = 0;
     bool second_home_page_ = false;

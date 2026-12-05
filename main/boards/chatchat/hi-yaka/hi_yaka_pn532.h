@@ -34,6 +34,7 @@ struct HiYaKaNfcTag {
 enum class HiYaKaNdefStatus : uint8_t {
     kOk,
     kEmpty,
+    kUnformatted,
     kUnsupported,
     kReadOnly,
     kOccupied,
@@ -62,13 +63,14 @@ public:
 
     esp_err_t Initialize();
     HiYaKaNfcPollResult PollIso14443A(HiYaKaNfcTag* tag, uint16_t timeout_ms = 250);
+    static std::string DescribeTag(const HiYaKaNfcTag& tag);
     // Use the same NFC worker that polled the tag. Keep the RF field on until done.
     HiYaKaNdefStatus ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetails* details);
     HiYaKaNdefStatus WriteNdefText(const HiYaKaNfcTag& tag, std::string_view text);
     // Presents this device's own read-only Type 4 tag. Polling must wait for it to exit.
     HiYaKaNfcEmulationResult EmulateNdefText(std::string_view text,
                                              const std::atomic_bool& cancelled,
-                                             uint16_t timeout_ms = 6000);
+                                             uint16_t timeout_ms = 15000);
     esp_err_t SetRfOff();
 
     bool ready() const { return device_ != nullptr; }

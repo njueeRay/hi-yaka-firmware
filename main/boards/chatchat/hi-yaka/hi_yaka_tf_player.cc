@@ -12,8 +12,17 @@
 #include <limits>
 #include <memory>
 
-bool HiYaKaTfPlayer::Start(const std::string& path) {
-    if (path.empty() || active_.exchange(true)) {
+namespace {
+extern const uint8_t kDemoStart[] asm("_binary_hi_yaka_demo_ogg_start");
+extern const uint8_t kDemoEnd[] asm("_binary_hi_yaka_demo_ogg_end");
+}  // namespace
+
+bool HiYaKaTfPlayer::Start(const std::string& path) { return !path.empty() && StartSource(path); }
+
+bool HiYaKaTfPlayer::StartDemo() { return StartSource({}); }
+
+bool HiYaKaTfPlayer::StartSource(const std::string& path) {
+    if (active_.exchange(true)) {
         return false;
     }
     path_ = path;
@@ -99,9 +108,10 @@ void HiYaKaTfPlayer::Play() {
 
 HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
     auto& audio = Application::GetInstance().GetAudioService();
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path_.c_str(), "rb"),
-                                                       &std::fclose);
-    if (!file) {
+    const bool demo = path_.empty();
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(
+        demo ? nullptr : std::fopen(path_.c_str(), "rb"), &std::fclose);
+    if (!demo && !file) {
         return State::Failed;
     }
 
@@ -143,18 +153,27 @@ HiYaKaTfPlayer::State HiYaKaTfPlayer::StreamTrack() {
         valid = false;
     });
     std::array<uint8_t, 1024> buffer{};
+    const auto* demo_cursor = kDemoStart;
     while (valid && !demux->HasError() && update_position()) {
         if (state_ == State::Paused) {
             vTaskDelay(1);
             continue;
         }
-        const size_t read = std::fread(buffer.data(), 1, buffer.size(), file.get());
+        const auto* data = demo ? demo_cursor : buffer.data();
+        const size_t read =
+            demo ? std::min(buffer.size(), static_cast<size_t>(kDemoEnd - demo_cursor))
+                 : std::fread(buffer.data(), 1, buffer.size(), file.get());
         if (read == 0) {
             break;
         }
-        demux->Process(buffer.data(), read);
+        if (demo) {
+            demo_cursor += read;
+        }
+        demux->Process(data, read);
     }
-    if (!valid || !std::feof(file.get()) || std::ferror(file.get()) || !demux->Finish()) {
+    const bool at_end =
+        demo ? demo_cursor == kDemoEnd : std::feof(file.get()) && !std::ferror(file.get());
+    if (!valid || !at_end || !demux->Finish()) {
         return State::Failed;
     }
     duration_ms_ = queued_ms;

@@ -11,6 +11,7 @@ class HiYaKaTfPlayer {
 public:
     enum class State { Idle, Playing, Paused, Finished, Failed };
     bool Start(const std::string& path);
+    bool StartDemo();
     void TogglePause();
     void Stop();
     bool active() const { return active_; }
@@ -21,6 +22,7 @@ public:
     int progress() const;
 
 private:
+    bool StartSource(const std::string& path);
     void Play();
     State StreamTrack();
 

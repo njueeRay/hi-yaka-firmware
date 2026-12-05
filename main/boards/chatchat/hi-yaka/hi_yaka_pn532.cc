@@ -10,6 +10,7 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <pn532-mifare.h>
 #include <pn532-ndef.h>
 
 namespace {
@@ -309,6 +310,212 @@ int DynamicLockPage(pn532_nfc_type_t subtype) {
     }
 }
 
+constexpr int kClassicBlockBytes = 16;
+constexpr int kClassicDataBlocks = 3;
+constexpr int kClassicSectorCount = 16;
+constexpr uint8_t kClassicAuthRefused = 0x14;  // UM0701 Table 13.
+constexpr std::array<uint8_t, 6> kPublicMadKey = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5};
+constexpr std::array<uint8_t, 6> kPublicNdefKey = {0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7};
+using ClassicBlock = std::array<uint8_t, kClassicBlockBytes>;
+using ClassicMad = std::array<uint8_t, 2 * kClassicBlockBytes>;
+
+struct ClassicNdefArea {
+    int first_sector = 0;
+    int sector_count = 0;
+};
+
+bool HasClassicMadCrc(const ClassicMad& mad) {
+    // AN10787 §3.7 preload E3h in the MIFARE CRC hardware. The equivalent
+    // MSB-first software implementation uses its bit-reversal C7h.
+    uint8_t crc = 0xC7;
+    for (size_t i = 1; i < mad.size(); ++i) {
+        crc ^= mad[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = static_cast<uint8_t>((crc << 1) ^ ((crc & 0x80) ? 0x1D : 0));
+        }
+    }
+    return crc == mad[0];
+}
+
+HiYaKaNdefStatus FindClassicNdefArea(pn532_t* device, const pn532_uid_t& target,
+                                     ClassicNdefArea* area) {
+    // Standard MAD1 public access only. A factory card without public MAD is
+    // left untouched; no transport or application keys are attempted.
+    if (!pn532_14443_authenticate(device, kPublicMadKey.data(), PN532_MIFARE_CMD_AUTH_A, &target,
+                                  1)) {
+        ESP_LOGI(kTag, "NFC Classic MAD unavailable: target_status=0x%02X",
+                 device->last_target_status);
+        return device->last_target_status == kClassicAuthRefused ? HiYaKaNdefStatus::kUnformatted
+                                                                 : HiYaKaNdefStatus::kIoError;
+    }
+    ClassicBlock trailer{};
+    ClassicMad mad{};
+    if (!pn532_14443_block_read(device, 3, trailer.data(), trailer.size()) ||
+        !pn532_14443_block_read(device, 1, mad.data(), kClassicBlockBytes) ||
+        !pn532_14443_block_read(device, 2, mad.data() + kClassicBlockBytes, kClassicBlockBytes)) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+    if ((trailer[9] & 0x83) != 0x81 || !HasClassicMadCrc(mad)) {
+        return HiYaKaNdefStatus::kUnformatted;
+    }
+    for (int sector = 1; sector < kClassicSectorCount; ++sector) {
+        // NFC AID 03E1h, least-significant byte first in the directory.
+        if (mad[2 * sector] != 0xE1 || mad[2 * sector + 1] != 0x03) {
+            continue;
+        }
+        if (area->sector_count == 0) {
+            area->first_sector = sector;
+        }
+        if (sector != area->first_sector + area->sector_count) {
+            return HiYaKaNdefStatus::kUnsupported;
+        }
+        ++area->sector_count;
+    }
+    return area->sector_count > 0 ? HiYaKaNdefStatus::kOk : HiYaKaNdefStatus::kUnformatted;
+}
+
+HiYaKaNdefStatus OpenClassicNdefSector(pn532_t* device, const pn532_uid_t& target, int first_block,
+                                       ClassicBlock* trailer) {
+    if (!pn532_14443_authenticate(device, kPublicNdefKey.data(), PN532_MIFARE_CMD_AUTH_A, &target,
+                                  first_block)) {
+        return device->last_target_status == kClassicAuthRefused ? HiYaKaNdefStatus::kReadOnly
+                                                                 : HiYaKaNdefStatus::kIoError;
+    }
+    if (!pn532_14443_block_read(device, first_block + kClassicDataBlocks, trailer->data(),
+                                trailer->size())) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+    if (((*trailer)[9] >> 6) != 1) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    return ((*trailer)[9] & 0x0C) == 0 ? HiYaKaNdefStatus::kOk : HiYaKaNdefStatus::kReadOnly;
+}
+
+HiYaKaNdefStatus ParseNdefBytes(std::string_view bytes, HiYaKaNdefDetails* details) {
+    pn532_ndef_message_parsed_t* raw = nullptr;
+    const auto status = pn532_ndef_parse_message(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                                 bytes.size(), &raw);
+    const NdefMessage message(raw, pn532_ndef_free_parsed_message);
+    if (status != PN532_NDEF_OK || !message) {
+        return MapNdefStatus(status == PN532_NDEF_OK ? PN532_NDEF_ERR_PARSE_FAILED : status);
+    }
+    DescribeMessage(*message, details);
+    return HiYaKaNdefStatus::kOk;
+}
+
+HiYaKaNdefStatus ReadClassicNdef(pn532_t* device, const pn532_uid_t& target,
+                                 HiYaKaNdefDetails* details) {
+    ClassicNdefArea area;
+    if (const auto status = FindClassicNdefArea(device, target, &area);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+
+    // Only data bytes from the contiguous public NFC sectors. Accumulate
+    // complete blocks so a TLV split between sectors is parsed correctly.
+    std::array<uint8_t, (kClassicSectorCount - 1) * kClassicDataBlocks * kClassicBlockBytes>
+        memory{};
+    size_t used = 0;
+    size_t tlv = 0;
+    for (int sector = area.first_sector; sector < area.first_sector + area.sector_count; ++sector) {
+        const int first_block = sector * (kClassicDataBlocks + 1);
+        ClassicBlock trailer{};
+        if (const auto status = OpenClassicNdefSector(device, target, first_block, &trailer);
+            status != HiYaKaNdefStatus::kOk) {
+            return status;
+        }
+        for (int block = 0; block < kClassicDataBlocks; ++block) {
+            if (!pn532_14443_block_read(device, first_block + block, memory.data() + used,
+                                        kClassicBlockBytes)) {
+                return HiYaKaNdefStatus::kIoError;
+            }
+            used += kClassicBlockBytes;
+            while (tlv < used) {
+                const uint8_t type = memory[tlv];
+                if (type == 0x00) {
+                    ++tlv;
+                    continue;
+                }
+                if (type == 0xFE) {
+                    return HiYaKaNdefStatus::kEmpty;
+                }
+                if (tlv + 2 > used) {
+                    break;
+                }
+                size_t header = 2;
+                size_t length = memory[tlv + 1];
+                if (length == 0xFF) {
+                    if (tlv + 4 > used) {
+                        break;
+                    }
+                    header = 4;
+                    length = (memory[tlv + 2] << 8) | memory[tlv + 3];
+                }
+                if (tlv + header + length > used) {
+                    break;
+                }
+                if (type == 0x03) {
+                    return length == 0 ? HiYaKaNdefStatus::kEmpty
+                                       : ParseNdefBytes(Bytes(memory.data() + tlv + header, length),
+                                                        details);
+                }
+                tlv += header + length;
+            }
+        }
+    }
+    return tlv == used ? HiYaKaNdefStatus::kEmpty : HiYaKaNdefStatus::kTooLarge;
+}
+
+HiYaKaNdefStatus WriteClassicNdef(pn532_t* device, const pn532_uid_t& target,
+                                  const pn532_ndef_message_t& message) {
+    ClassicNdefArea area;
+    if (const auto status = FindClassicNdefArea(device, target, &area);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    // A single public data block is sufficient for the product's HiYaKa demo.
+    // Never modify a directory, a sector trailer or adjacent application data.
+    const int first_block = area.first_sector * (kClassicDataBlocks + 1);
+    ClassicBlock trailer{};
+    if (const auto status = OpenClassicNdefSector(device, target, first_block, &trailer);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    // AN1305 Table 5/Table 12 and MF1S50YYX_V1 Figure 10. The two supported
+    // write layouts grant public Key A write on a 000b data block.
+    constexpr std::array<uint8_t, 3> kSectorReadWrite = {0x7F, 0x07, 0x88};
+    constexpr std::array<uint8_t, 3> kSectorBlockedReadWrite = {0x77, 0x8F, 0x08};
+    if ((trailer[9] & 0x03) != 0 ||
+        (!std::equal(kSectorReadWrite.begin(), kSectorReadWrite.end(), trailer.begin() + 6) &&
+         !std::equal(kSectorBlockedReadWrite.begin(), kSectorBlockedReadWrite.end(),
+                     trailer.begin() + 6))) {
+        return HiYaKaNdefStatus::kReadOnly;
+    }
+    ClassicBlock new_block{};
+    if (!pn532_14443_block_read(device, first_block, new_block.data(), new_block.size())) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+    constexpr std::array<uint8_t, 3> kEmptyTlv = {0x03, 0x00, 0xFE};
+    if (!std::equal(kEmptyTlv.begin(), kEmptyTlv.end(), new_block.begin()) ||
+        !std::all_of(new_block.begin() + kEmptyTlv.size(), new_block.end(),
+                     [](uint8_t b) { return b == 0; })) {
+        return HiYaKaNdefStatus::kOccupied;
+    }
+    const size_t size =
+        pn532_ndef_encode_message(&message, new_block.data() + 2, new_block.size() - 3);
+    if (size == 0) {
+        return HiYaKaNdefStatus::kTooLarge;
+    }
+    new_block[1] = static_cast<uint8_t>(size);
+    new_block[2 + size] = 0xFE;
+    ClassicBlock verify{};
+    return pn532_14443_block_write(device, first_block, new_block.data(), new_block.size()) == 0 &&
+                   pn532_14443_block_read(device, first_block, verify.data(), verify.size()) &&
+                   verify == new_block
+               ? HiYaKaNdefStatus::kOk
+               : HiYaKaNdefStatus::kIoError;
+}
+
 // NFC Forum Type 4 mapping version 2.0. The reader may only select and read
 // the capability container and the synthetic NDEF file.
 constexpr uint16_t kCapabilityFileId = 0xE103;
@@ -322,6 +529,100 @@ constexpr std::array<uint8_t, 7> kNdefAid = {0xD2, 0x76, 0x00, 0x00, 0x85, 0x01,
 
 using Type4File = std::array<uint8_t, kType4NdefFileCapacity>;
 using Type4Response = std::array<uint8_t, kType4MaxRead + 2>;
+
+HiYaKaNdefStatus ExchangeType4(pn532_t* device, const uint8_t* command, size_t command_size,
+                               uint8_t* data, size_t expected_size) {
+    Type4Response response{};
+    size_t size = response.size();
+    if (!pn532_14443_4_transceive(device, command, command_size, response.data(), &size) ||
+        size < 2) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+    const uint16_t sw = (response[size - 2] << 8) | response[size - 1];
+    if (sw == 0x6A82) {
+        return HiYaKaNdefStatus::kUnformatted;
+    }
+    if (sw == 0x6982 || sw == 0x6985) {
+        return HiYaKaNdefStatus::kReadOnly;
+    }
+    if (sw != 0x9000 || (expected_size > 0 && size != expected_size + 2)) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    if (expected_size > 0) {
+        std::copy_n(response.begin(), expected_size, data);
+    }
+    return HiYaKaNdefStatus::kOk;
+}
+
+HiYaKaNdefStatus ReadType4Binary(pn532_t* device, uint16_t offset, uint8_t* data, size_t size) {
+    const std::array<uint8_t, 5> command = {0x00, 0xB0, static_cast<uint8_t>(offset >> 8),
+                                            static_cast<uint8_t>(offset),
+                                            static_cast<uint8_t>(size)};
+    return ExchangeType4(device, command.data(), command.size(), data, size);
+}
+
+HiYaKaNdefStatus ReadType4Ndef(pn532_t* device, HiYaKaNdefDetails* details) {
+    std::array<uint8_t, 13> select_app{0x00, 0xA4, 0x04, 0x00, kNdefAid.size()};
+    std::copy(kNdefAid.begin(), kNdefAid.end(), select_app.begin() + 5);
+    if (const auto status = ExchangeType4(device, select_app.data(), select_app.size(), nullptr, 0);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    std::array<uint8_t, 7> select_file = {0x00, 0xA4, 0x00, 0x0C, 2, 0xE1, 0x03};
+    if (const auto status =
+            ExchangeType4(device, select_file.data(), select_file.size(), nullptr, 0);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    std::array<uint8_t, 15> cc{};
+    if (const auto status = ReadType4Binary(device, 0, cc.data(), cc.size());
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    const size_t mle = (cc[3] << 8) | cc[4];
+    const int cc_len = (cc[0] << 8) | cc[1];
+    const int file_capacity = (cc[11] << 8) | cc[12];
+    // Standard NDEF File Control TLV, no extended addressing or non-NDEF apps.
+    if (cc_len < 15 || (cc[2] >> 4) != 2 || mle < 15 || cc[7] != 0x04 || cc[8] != 0x06 ||
+        file_capacity <= 2) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    if (cc[13] != 0x00) {
+        return HiYaKaNdefStatus::kReadOnly;
+    }
+    select_file[5] = cc[9];
+    select_file[6] = cc[10];
+    if (const auto status =
+            ExchangeType4(device, select_file.data(), select_file.size(), nullptr, 0);
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    std::array<uint8_t, 2> nlen{};
+    if (const auto status = ReadType4Binary(device, 0, nlen.data(), nlen.size());
+        status != HiYaKaNdefStatus::kOk) {
+        return status;
+    }
+    const size_t total = (nlen[0] << 8) | nlen[1];
+    if (total == 0) {
+        return HiYaKaNdefStatus::kEmpty;
+    }
+    constexpr size_t kMaxNdefReadBytes = 888;
+    if (total > kMaxNdefReadBytes || total > static_cast<size_t>(file_capacity - 2)) {
+        return HiYaKaNdefStatus::kTooLarge;
+    }
+    std::array<uint8_t, kMaxNdefReadBytes> message{};
+    size_t offset = 0;
+    while (offset < total) {
+        const size_t chunk =
+            std::min({total - offset, mle - 2, static_cast<size_t>(kType4MaxRead)});
+        if (const auto status = ReadType4Binary(device, offset + 2, message.data() + offset, chunk);
+            status != HiYaKaNdefStatus::kOk) {
+            return status;
+        }
+        offset += chunk;
+    }
+    return ParseNdefBytes(Bytes(message.data(), total), details);
+}
 
 struct Type4Selection {
     bool application = false;
@@ -391,6 +692,7 @@ HiYaKaNfcEmulationResult RunType4Target(pn532_t* device, const Type4File& file, 
     if (!pn532_execute_command(device, kSetParameters, &kPiccParameters, 1, nullptr, &received,
                                kNdefCommandTimeoutMs) ||
         received != 0) {
+        ESP_LOGW(kTag, "NFC target setup failed: cmd_state=%u", device->last_command_status);
         return HiYaKaNfcEmulationResult::kIoError;
     }
 
@@ -407,14 +709,18 @@ HiYaKaNfcEmulationResult RunType4Target(pn532_t* device, const Type4File& file, 
 
     std::array<uint8_t, PN532_MAX_BUF_SIZE> request{};
     bool activated = false;
+    unsigned activation_windows = 0;
     while (!cancelled.load() && esp_timer_get_time() < deadline_us) {
         // On timeout the component sends the UM0701 §6.2.2 abort ACK.
         // Slice the activation wait so cancel can run with no external field.
         const int64_t start_us = esp_timer_get_time();
-        const uint16_t wait_ms = std::clamp<int64_t>((deadline_us - start_us) / 1000, 1, 750);
+        const uint16_t wait_ms = std::clamp<int64_t>((deadline_us - start_us) / 1000, 1, 2500);
+        ++activation_windows;
         received = request.size();
         if (pn532_execute_command(device, kTgInitAsTarget, target.data(), target.size(),
                                   request.data(), &received, wait_ms)) {
+            ESP_LOGI(kTag, "NFC target activation: mode=0x%02X frame_bytes=%u attempt=%u",
+                     request[0], static_cast<unsigned>(received), activation_windows);
             if (received < 3 || (request[0] & 0x7F) != 0x08 || request[1] != 0xE0) {
                 return HiYaKaNfcEmulationResult::kIoError;
             }
@@ -422,23 +728,35 @@ HiYaKaNfcEmulationResult RunType4Target(pn532_t* device, const Type4File& file, 
             break;
         }
         if (esp_timer_get_time() - start_us < wait_ms * 1000) {
+            ESP_LOGW(kTag, "NFC target activation failed early: cmd_state=%u attempt=%u",
+                     device->last_command_status, activation_windows);
             return HiYaKaNfcEmulationResult::kIoError;
         }
+    }
+    if (!activated) {
+        ESP_LOGI(kTag, "NFC target not activated: windows=%u cancelled=%d", activation_windows,
+                 cancelled.load());
     }
 
     Type4Selection selection;
     std::bitset<kType4NdefFileCapacity> covered;
     size_t sent_ndef_bytes = 0;
+    unsigned apdus = 0;
     while (activated && !cancelled.load() && esp_timer_get_time() < deadline_us) {
         received = request.size();
         if (!pn532_execute_command(device, kTgGetData, nullptr, 0, request.data(), &received,
                                    250)) {
+            ESP_LOGI(kTag, "NFC target wait APDU ended: cmd_state=%u apdus=%u",
+                     device->last_command_status, apdus);
             break;
         }
-        if (received == 0 || request[0] == 0x29) {  // Target released by reader.
+        if (received == 1 && request[0] == 0x29) {  // Target released by reader.
+            ESP_LOGI(kTag, "NFC target released: apdus=%u", apdus);
             break;
         }
-        if (request[0] != 0) {  // Includes unsupported chained requests.
+        if (received <= 1 || request[0] != 0) {  // Includes unsupported chained requests.
+            ESP_LOGW(kTag, "NFC target get data failed: status=0x%02X frame_bytes=%u", request[0],
+                     static_cast<unsigned>(received));
             return HiYaKaNfcEmulationResult::kIoError;
         }
         pn532_apdu_command_t apdu{};
@@ -446,6 +764,11 @@ HiYaKaNfcEmulationResult RunType4Target(pn532_t* device, const Type4File& file, 
             pn532_apdu_parse_command(request.data() + 1, received - 1, &apdu) == ESP_OK
                 ? HandleType4Command(apdu, file, &selection)
                 : Type4Reply{.status = 0x6700};
+        if (++apdus <= 12 || reply.status != 0x9000) {
+            ESP_LOGI(kTag, "NFC target APDU #%u: ins=0x%02X file=0x%04X sw=0x%04X send_bytes=%u",
+                     apdus, apdu.ins, selection.file_id, reply.status,
+                     static_cast<unsigned>(reply.size));
+        }
         Type4Response response{};
         size_t response_size = 0;
         if (pn532_apdu_build_response(response.data(), response.size(), reply.data, reply.size,
@@ -457,6 +780,8 @@ HiYaKaNfcEmulationResult RunType4Target(pn532_t* device, const Type4File& file, 
         if (!pn532_execute_command(device, kTgSetData, response.data(), response_size,
                                    request.data(), &received, kNdefCommandTimeoutMs) ||
             received != 1 || request[0] != 0) {
+            ESP_LOGW(kTag, "NFC target set data failed: cmd_state=%u apdus=%u",
+                     device->last_command_status, apdus);
             return HiYaKaNfcEmulationResult::kIoError;
         }
         if (selection.file_id == kNdefFileId && apdu.ins == 0xB0 && reply.size > 0) {
@@ -567,6 +892,10 @@ HiYaKaNfcPollResult HiYaKaPn532::PollIso14443A(HiYaKaNfcTag* tag,
     return HiYaKaNfcPollResult::kProtocolError;
 }
 
+std::string HiYaKaPn532::DescribeTag(const HiYaKaNfcTag& tag) {
+    return IsValidUid(tag) ? CardType(MakeTarget(tag)) : "";
+}
+
 HiYaKaNdefStatus HiYaKaPn532::ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetails* details) {
     if (details == nullptr || !IsValidUid(tag)) {
         return HiYaKaNdefStatus::kIoError;
@@ -574,8 +903,9 @@ HiYaKaNdefStatus HiYaKaPn532::ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetail
     *details = {};
     auto target = MakeTarget(tag);
     details->card_type = CardType(target);
-    if (target.subtype != PN532_MIFARE_ULTRALIGHT) {
-        // A Type A UID/SAK alone does not establish a publicly readable NDEF mapping.
+    const bool classic_1k = tag.sak == 0x08 && target.subtype == PN532_MIFARE_CLASSIC_1K;
+    const bool iso_dep = target.subtype == PN532_MIFARE_DESFIRE;
+    if (!classic_1k && !iso_dep && target.subtype != PN532_MIFARE_ULTRALIGHT) {
         return HiYaKaNdefStatus::kUnsupported;
     }
     std::unique_lock lock(command_mutex_, std::try_to_lock);
@@ -585,6 +915,12 @@ HiYaKaNdefStatus HiYaKaPn532::ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetail
     device_->timeout_ms = kNdefCommandTimeoutMs;
     if (!pn532_14443_select_by_uid(device_, &target)) {
         return HiYaKaNdefStatus::kIoError;
+    }
+    if (classic_1k) {
+        return ReadClassicNdef(device_, target, details);
+    }
+    if (iso_dep) {
+        return ReadType4Ndef(device_, details);
     }
     bool needs_reselect = false;
     if (tag.uid_length == 7 && tag.uid[0] == 0x04) {
@@ -602,7 +938,8 @@ HiYaKaNdefStatus HiYaKaPn532::ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetail
         return HiYaKaNdefStatus::kIoError;
     }
     if (cc[0] != kType2Magic) {
-        return HiYaKaNdefStatus::kUnsupported;
+        return target.subtype == PN532_MIFARE_ULTRALIGHT ? HiYaKaNdefStatus::kUnsupported
+                                                         : HiYaKaNdefStatus::kUnformatted;
     }
     if (target.subtype == PN532_MIFARE_ULTRALIGHT) {
         details->card_type = "NFC Type 2";
@@ -625,8 +962,13 @@ HiYaKaNdefStatus HiYaKaPn532::ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetail
 }
 
 HiYaKaNdefStatus HiYaKaPn532::WriteNdefText(const HiYaKaNfcTag& tag, std::string_view text) {
-    if (!IsValidUid(tag) || tag.target_count != 1 || tag.uid_length != 7 || tag.uid[0] != 0x04 ||
-        tag.sak != 0x00) {
+    if (!IsValidUid(tag) || tag.target_count != 1) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    auto target = MakeTarget(tag);
+    const bool classic_1k = tag.sak == 0x08 && target.subtype == PN532_MIFARE_CLASSIC_1K;
+    const bool ntag_candidate = tag.uid_length == 7 && tag.uid[0] == 0x04 && tag.sak == 0x00;
+    if (!classic_1k && !ntag_candidate) {
         return HiYaKaNdefStatus::kUnsupported;
     }
     pn532_ndef_record_t record{};
@@ -640,9 +982,12 @@ HiYaKaNdefStatus HiYaKaPn532::WriteNdefText(const HiYaKaNfcTag& tag, std::string
         return HiYaKaNdefStatus::kIoError;
     }
     device_->timeout_ms = kNdefCommandTimeoutMs;
-    auto target = MakeTarget(tag);
     if (!pn532_14443_select_by_uid(device_, &target)) {
         return HiYaKaNdefStatus::kIoError;
+    }
+    const pn532_ndef_message_t message{&record, 1, 1};
+    if (classic_1k) {
+        return WriteClassicNdef(device_, target, message);
     }
     bool needs_reselect = false;
     target.subtype = ReadNtagModel(device_, &needs_reselect);
@@ -658,8 +1003,10 @@ HiYaKaNdefStatus HiYaKaPn532::WriteNdefText(const HiYaKaNfcTag& tag, std::string
         !pn532_14443_block_read(device_, lock_page, dynamic_lock.data(), dynamic_lock.size())) {
         return HiYaKaNdefStatus::kIoError;
     }
-    if (cc[0] != kType2Magic || (cc[1] >> 4) != 1 || cc[2] == 0 ||
-        cc[2] * 2 > lock_page - kType2FirstPage) {
+    if (cc[0] != kType2Magic || cc[2] == 0) {
+        return HiYaKaNdefStatus::kUnformatted;
+    }
+    if ((cc[1] >> 4) != 1 || cc[2] * 2 > lock_page - kType2FirstPage) {
         return HiYaKaNdefStatus::kUnsupported;
     }
     // Refuse protected or virtualized data before issuing the first WRITE.
@@ -672,7 +1019,6 @@ HiYaKaNdefStatus HiYaKaPn532::WriteNdefText(const HiYaKaNfcTag& tag, std::string
     if (!HasEmptyNdef(Bytes(cc.data() + kType2PageBytes, cc.size() - kType2PageBytes))) {
         return HiYaKaNdefStatus::kOccupied;
     }
-    const pn532_ndef_message_t message{&record, 1, 1};
     constexpr int max_pages = (kWritableTextBytes + 6 + 5 + 3 + 3) / kType2PageBytes;
     const auto status = pn532_ndef_write_to_selected_card(device_, &message, kType2FirstPage,
                                                           kType2PageBytes, max_pages);
@@ -718,10 +1064,18 @@ HiYaKaNfcEmulationResult HiYaKaPn532::EmulateNdefText(std::string_view text,
     if (!pn532_set_rf_off(device_)) {
         return HiYaKaNfcEmulationResult::kIoError;
     }
-    const int64_t deadline_us = esp_timer_get_time() + 1000 * std::min<uint16_t>(timeout_ms, 8000);
+    const uint16_t window_ms = std::min<uint16_t>(timeout_ms, 15000);
+    pn532_general_status_t status{};
+    const bool status_ok = pn532_get_general_status(device_, &status);
+    ESP_LOGI(kTag, "NFC target start: window_ms=%u field_before_wait=%s", window_ms,
+             !status_ok ? "unknown" : (status.field_present ? "present" : "absent"));
+    const int64_t deadline_us = esp_timer_get_time() + 1000 * window_ms;
     const auto outcome = RunType4Target(device_, file, size + 2, cancelled, deadline_us);
     // Restore SAM and default reader parameters and verify NFC responds again.
-    return pn532_recover(device_) ? outcome : HiYaKaNfcEmulationResult::kIoError;
+    const bool recovered = pn532_recover(device_);
+    ESP_LOGI(kTag, "NFC target end: outcome=%u reader_restored=%d", static_cast<unsigned>(outcome),
+             recovered);
+    return recovered ? outcome : HiYaKaNfcEmulationResult::kIoError;
 }
 
 esp_err_t HiYaKaPn532::SetRfOff() {
