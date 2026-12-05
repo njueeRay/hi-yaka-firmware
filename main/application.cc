@@ -126,6 +126,11 @@ void Application::Initialize() {
 #endif
     });
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    // Install the bundled font before board UI labels capture its pointer.
+    voice_assets_ready_ = Assets::GetInstance().Apply(false);
+    ESP_LOGI(TAG, "BRINGUP voice assets applied=%d", voice_assets_ready_);
+#endif
     board.OnApplicationReady();
 
     // Start the clock timer to update the status bar
@@ -408,9 +413,7 @@ void Application::ActivationTask() {
     ota_ = std::make_unique<Ota>();
 
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
-    const bool assets_ready = Assets::GetInstance().Apply(false);
-    ESP_LOGI(TAG, "BRINGUP voice assets applied=%d", assets_ready);
-    if (assets_ready) {
+    if (voice_assets_ready_) {
         audio_service_.EnableWakeWordDetection(true);
         ESP_LOGI(TAG, "BRINGUP local voice recognition running=%d",
                  audio_service_.IsWakeWordRunning());

@@ -158,6 +158,7 @@ private:
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    bool voice_assets_ready_ = false;
     bool voice_activation_complete_ = false;
 #endif
 

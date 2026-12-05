@@ -9,6 +9,18 @@ BOARD_DIR = ROOT / "main" / "boards" / "chatchat" / "hi-yaka"
 
 
 class HiYaKaBoardContractTest(unittest.TestCase):
+    def test_v3_applies_bundled_assets_before_starting_the_launcher(self):
+        application = (ROOT / "main" / "application.cc").read_text(encoding="utf-8")
+        _, startup = application.split("void Application::Initialize() {", 1)
+        startup, _, activation = startup.partition("void Application::ActivationTask() {")
+        self.assertLess(
+            startup.index("voice_assets_ready_ = Assets::GetInstance().Apply(false)"),
+            startup.index("board.OnApplicationReady();"),
+        )
+        activation = activation.split("\nvoid Application::", 1)[0]
+        self.assertIn("if (voice_assets_ready_)", activation)
+        self.assertNotIn("Assets::GetInstance().Apply(", activation)
+
     def test_first_article_profile_adds_only_revised_board_options(self):
         config = json.loads((BOARD_DIR / "config.json").read_text(encoding="utf-8"))
         builds = {build["name"]: set(build["sdkconfig_append"]) for build in config["builds"]}
