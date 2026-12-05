@@ -128,6 +128,8 @@ public   -> ChatChatTech/yaka（仅用于受控快照发布，不做日常同步
 
 任何发布说明必须说清最高证据等级和未覆盖项。仿真器的通过属于 L0/L0.5 辅助证据，不能替代 L1 以上的实板证据。
 
+HiYaKa V3 的版本、实板门禁、发行和回退以[固件发版规范](FIRMWARE_RELEASE_POLICY.md)为准。
+
 ## 11. 公开快照发布检查
 
 发布到 `ChatChatTech/yaka/firmware` 前必须：

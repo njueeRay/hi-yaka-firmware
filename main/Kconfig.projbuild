@@ -1200,6 +1200,17 @@ menu "HiYaKa pre-board laboratory features"
         depends on HI_YAKA_ENABLE_STORAGE && HI_YAKA_ENABLE_AUXILIARY_SENSORS
         default n
 
+    config HI_YAKA_SPEECH_INTERRUPT
+        bool "Experimental HiYaKa speech interruption during replies"
+        depends on HI_YAKA_FIRST_ARTICLE_LAUNCHER && IDF_TARGET_ESP32C6
+        default n
+        help
+            Detect near-end speech locally after cancelling speaker echo.
+            Once triggered, carry the beginning of the utterance into the new
+            listening turn. Keep the configured wake word for the idle state.
+            Enable only in diagnostic builds while rejecting device self-echo
+            is still under validation.
+
     config HI_YAKA_ENABLE_INPUT
         bool "Enable provisional physical input adapter"
         default n

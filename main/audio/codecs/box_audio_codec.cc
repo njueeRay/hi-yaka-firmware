@@ -257,10 +257,10 @@ BoxAudioCodec::BoxAudioCodec(void* i2c_master_handle, int input_sample_rate, int
                              gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                              gpio_num_t din, gpio_num_t pa_pin, uint8_t es8311_addr,
                              uint8_t es7210_addr, bool input_reference, float input_gain,
-                             int reference_gain_channel, float reference_gain,
-                             i2c_port_t i2c_port, uint32_t es7210_mic_mask,
-                             bool speaker_pa_enabled, bool std_stereo_input,
-                             bool graceful_init_failure) {
+                             int reference_gain_channel, float reference_gain, i2c_port_t i2c_port,
+                             uint32_t es7210_mic_mask, bool speaker_pa_enabled,
+                             bool std_stereo_input, bool graceful_init_failure,
+                             const i2s_event_callbacks_t* event_callbacks, void* event_context) {
     graceful_init_failure_ = graceful_init_failure;
     auto fail = [this](const char* stage) {
         ESP_LOGE(TAG, "initialization failed at %s; graceful=%d", stage,
@@ -280,7 +280,7 @@ BoxAudioCodec::BoxAudioCodec(void* i2c_master_handle, int input_sample_rate, int
     speaker_pa_enabled_ = speaker_pa_enabled;
     std_stereo_input_ = std_stereo_input;
 
-    if (!CreateDuplexChannels(mclk, bclk, ws, dout, din)) {
+    if (!CreateDuplexChannels(mclk, bclk, ws, dout, din, event_callbacks, event_context)) {
         fail("I2S duplex channels");
         return;
     }
@@ -437,7 +437,10 @@ BoxAudioCodec::~BoxAudioCodec() {
     }
 }
 
-bool BoxAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
+bool BoxAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws,
+                                         gpio_num_t dout, gpio_num_t din,
+                                         const i2s_event_callbacks_t* event_callbacks,
+                                         void* event_context) {
     if (input_sample_rate_ != output_sample_rate_) {
         ESP_LOGE(TAG, "I2S input/output sample-rate mismatch");
         return false;
@@ -543,6 +546,21 @@ bool BoxAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_
     if (result != ESP_OK) {
         ESP_LOGE(TAG, "I2S RX initialization failed: %s", esp_err_to_name(result));
         return false;
+    }
+    if (event_callbacks != nullptr) {
+        i2s_event_callbacks_t transmit{};
+        transmit.on_sent = event_callbacks->on_sent;
+        i2s_event_callbacks_t receive{};
+        receive.on_recv = event_callbacks->on_recv;
+        const auto tx_result =
+            i2s_channel_register_event_callback(tx_handle_, &transmit, event_context);
+        const auto rx_result =
+            i2s_channel_register_event_callback(rx_handle_, &receive, event_context);
+        i2s_event_callbacks_ready_ = tx_result == ESP_OK && rx_result == ESP_OK;
+        if (!i2s_event_callbacks_ready_) {
+            ESP_LOGW(TAG, "Optional I2S callbacks unavailable: TX=%s RX=%s",
+                     esp_err_to_name(tx_result), esp_err_to_name(rx_result));
+        }
     }
     result = i2s_channel_enable(tx_handle_);
     if (result != ESP_OK) {
