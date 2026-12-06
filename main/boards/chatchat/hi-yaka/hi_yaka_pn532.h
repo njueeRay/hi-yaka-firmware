@@ -40,6 +40,7 @@ enum class HiYaKaNdefStatus : uint8_t {
     kOccupied,
     kTooLarge,
     kIoError,
+    kInitializationIncomplete,
 };
 
 struct HiYaKaNdefDetails {
@@ -67,6 +68,8 @@ public:
     // Use the same NFC worker that polled the tag. Keep the RF field on until done.
     HiYaKaNdefStatus ReadNdef(const HiYaKaNfcTag& tag, HiYaKaNdefDetails* details);
     HiYaKaNdefStatus WriteNdefText(const HiYaKaNfcTag& tag, std::string_view text);
+    bool IsFactoryBlankClassic(const HiYaKaNfcTag& tag);
+    HiYaKaNdefStatus InitializeClassicNdefText(const HiYaKaNfcTag& tag, std::string_view text);
     // Presents this device's own read-only Type 4 tag. Polling must wait for it to exit.
     HiYaKaNfcEmulationResult EmulateNdefText(std::string_view text,
                                              const std::atomic_bool& cancelled,

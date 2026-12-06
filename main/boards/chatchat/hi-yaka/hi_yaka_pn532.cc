@@ -10,6 +10,7 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <nvs.h>
 #include <pn532-mifare.h>
 #include <pn532-ndef.h>
 
@@ -318,13 +319,18 @@ constexpr std::array<uint8_t, 6> kPublicMadKey = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 
 constexpr std::array<uint8_t, 6> kPublicNdefKey = {0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7};
 using ClassicBlock = std::array<uint8_t, kClassicBlockBytes>;
 using ClassicMad = std::array<uint8_t, 2 * kClassicBlockBytes>;
+using ClassicKey = std::array<uint8_t, 6>;
+constexpr ClassicKey kClassicFactoryKey{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+constexpr ClassicBlock kClassicFactoryTrailer{
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0x80, 0x69,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 struct ClassicNdefArea {
     int first_sector = 0;
     int sector_count = 0;
 };
 
-bool HasClassicMadCrc(const ClassicMad& mad) {
+uint8_t ClassicMadCrc(const ClassicMad& mad) {
     // AN10787 §3.7 preload E3h in the MIFARE CRC hardware. The equivalent
     // MSB-first software implementation uses its bit-reversal C7h.
     uint8_t crc = 0xC7;
@@ -334,13 +340,93 @@ bool HasClassicMadCrc(const ClassicMad& mad) {
             crc = static_cast<uint8_t>((crc << 1) ^ ((crc & 0x80) ? 0x1D : 0));
         }
     }
-    return crc == mad[0];
+    return crc;
+}
+
+bool AuthenticateClassic(pn532_t* device, const pn532_uid_t& target, int block,
+                         const ClassicKey& key, uint8_t command = PN532_MIFARE_CMD_AUTH_A) {
+    // A failed authentication can drop the target. Select afresh, and reject a
+    // replacement card or any field with more than one target before addressing it.
+    const std::unique_ptr<pn532_uids_array_t, decltype(&std::free)> cards(
+        pn532_14443_get_all_uids_ex(device, nullptr), std::free);
+    if (!cards || cards->uids_count != 1) {
+        return false;
+    }
+    const auto& present = cards->uids[0];
+    return present.uid_length == target.uid_length && present.sak == target.sak &&
+           present.atqa == target.atqa &&
+           std::equal(target.uid, target.uid + target.uid_length, present.uid) &&
+           pn532_14443_select_by_uid(device, &present) &&
+           pn532_14443_authenticate(device, key.data(), command, &present, block);
+}
+
+bool IsFactoryClassicSector(pn532_t* device, const pn532_uid_t& target, int sector) {
+    const int base = sector * (kClassicDataBlocks + 1);
+    const int first = base + (sector == 0 ? 1 : 0);
+    const int trailer = base + kClassicDataBlocks;
+    ClassicBlock data{};
+    // With factory permissions, authentication with Key A allows reading the
+    // access bytes, GPB and factory Key B. The manufacturer block is immutable here.
+    if (!AuthenticateClassic(device, target, first, kClassicFactoryKey) ||
+        !pn532_14443_block_read(device, trailer, data.data(), data.size()) ||
+        !std::equal(kClassicFactoryTrailer.begin() + 6, kClassicFactoryTrailer.end(),
+                    data.begin() + 6)) {
+        return false;
+    }
+    for (int block = first; block < trailer; ++block) {
+        if (!pn532_14443_block_read(device, block, data.data(), data.size()) ||
+            data != ClassicBlock{}) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsFactoryClassic(pn532_t* device, const pn532_uid_t& target) {
+    for (int sector = 0; sector < kClassicSectorCount; ++sector) {
+        if (!IsFactoryClassicSector(device, target, sector)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LoadClassicAdministrationKey(ClassicKey* key) {
+    nvs_handle_t handle;
+    if (nvs_open("hi_yaka_nfc", NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    size_t size = key->size();
+    esp_err_t status = nvs_get_blob(handle, "classic_key_b", key->data(), &size);
+    const auto usable = [&] {
+        return *key != ClassicKey{} && *key != kClassicFactoryKey &&
+               *key != kPublicMadKey && *key != kPublicNdefKey;
+    };
+    if (status == ESP_ERR_NVS_NOT_FOUND) {
+        do {
+            esp_fill_random(key->data(), key->size());
+        } while (!usable());
+        status = nvs_set_blob(handle, "classic_key_b", key->data(), key->size());
+        if (status == ESP_OK) {
+            status = nvs_commit(handle);
+        }
+    }
+    nvs_close(handle);
+    return status == ESP_OK && size == key->size() && usable();
+}
+
+ClassicBlock MakeClassicTrailer(const ClassicKey& key_a, const std::array<uint8_t, 4>& access,
+                                const ClassicKey& key_b) {
+    ClassicBlock trailer{};
+    std::copy(key_a.begin(), key_a.end(), trailer.begin());
+    std::copy(access.begin(), access.end(), trailer.begin() + 6);
+    std::copy(key_b.begin(), key_b.end(), trailer.begin() + 10);
+    return trailer;
 }
 
 HiYaKaNdefStatus FindClassicNdefArea(pn532_t* device, const pn532_uid_t& target,
                                      ClassicNdefArea* area) {
-    // Standard MAD1 public access only. A factory card without public MAD is
-    // left untouched; no transport or application keys are attempted.
+    // The ordinary NDEF reader uses standard MAD1 public access.
     if (!pn532_14443_authenticate(device, kPublicMadKey.data(), PN532_MIFARE_CMD_AUTH_A, &target,
                                   1)) {
         ESP_LOGI(kTag, "NFC Classic MAD unavailable: target_status=0x%02X",
@@ -355,7 +441,7 @@ HiYaKaNdefStatus FindClassicNdefArea(pn532_t* device, const pn532_uid_t& target,
         !pn532_14443_block_read(device, 2, mad.data() + kClassicBlockBytes, kClassicBlockBytes)) {
         return HiYaKaNdefStatus::kIoError;
     }
-    if ((trailer[9] & 0x83) != 0x81 || !HasClassicMadCrc(mad)) {
+    if ((trailer[9] & 0x83) != 0x81 || ClassicMadCrc(mad) != mad[0]) {
         return HiYaKaNdefStatus::kUnformatted;
     }
     for (int sector = 1; sector < kClassicSectorCount; ++sector) {
@@ -1035,6 +1121,113 @@ HiYaKaNdefStatus HiYaKaPn532::WriteNdefText(const HiYaKaNfcTag& tag, std::string
                    std::equal(encoded.begin(), encoded.begin() + size, verify->raw_data)
                ? HiYaKaNdefStatus::kOk
                : HiYaKaNdefStatus::kIoError;
+}
+
+bool HiYaKaPn532::IsFactoryBlankClassic(const HiYaKaNfcTag& tag) {
+    if (!IsValidUid(tag) || tag.target_count != 1 || tag.sak != 0x08) {
+        return false;
+    }
+    const auto target = MakeTarget(tag);
+    std::unique_lock lock(command_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || device_ == nullptr || target.subtype != PN532_MIFARE_CLASSIC_1K) {
+        return false;
+    }
+    device_->timeout_ms = kNdefCommandTimeoutMs;
+    return IsFactoryClassic(device_, target);
+}
+
+HiYaKaNdefStatus HiYaKaPn532::InitializeClassicNdefText(const HiYaKaNfcTag& tag,
+                                                       std::string_view text) {
+    if (!IsValidUid(tag) || tag.target_count != 1 || tag.sak != 0x08) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    const auto target = MakeTarget(tag);
+    if (target.subtype != PN532_MIFARE_CLASSIC_1K) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    pn532_ndef_record_t record{};
+    TextPayload payload{};
+    if (!BuildText(text, &record, &payload)) {
+        return HiYaKaNdefStatus::kUnsupported;
+    }
+    ClassicBlock ndef{};
+    const pn532_ndef_message_t message{&record, 1, 1};
+    const size_t size = pn532_ndef_encode_message(&message, ndef.data() + 2, ndef.size() - 3);
+    if (size == 0) {
+        return HiYaKaNdefStatus::kTooLarge;
+    }
+    ndef[0] = 0x03;
+    ndef[1] = static_cast<uint8_t>(size);
+    ndef[2 + size] = 0xFE;
+
+    std::unique_lock lock(command_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || device_ == nullptr) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+    device_->timeout_ms = kNdefCommandTimeoutMs;
+    if (!IsFactoryClassic(device_, target)) {
+        return HiYaKaNdefStatus::kOccupied;
+    }
+    ClassicKey key_b{};
+    if (!LoadClassicAdministrationKey(&key_b)) {
+        return HiYaKaNdefStatus::kIoError;
+    }
+
+    // AN1305 §6.5. Prepare the public NDEF sector before publishing its MAD1 entry.
+    constexpr int kMadBlock = 1;
+    constexpr int kMadTrailerBlock = 3;
+    constexpr int kNdefBlock = 4;
+    constexpr int kNdefTrailerBlock = 7;
+    ClassicMad mad{};
+    mad[2] = 0xE1;
+    mad[3] = 0x03;
+    mad[0] = ClassicMadCrc(mad);
+    ClassicBlock directory{};
+    std::copy_n(mad.begin(), directory.size(), directory.begin());
+    const auto ndef_trailer = MakeClassicTrailer(kPublicNdefKey, {0x7F, 0x07, 0x88, 0x40}, key_b);
+    const auto mad_trailer = MakeClassicTrailer(kPublicMadKey, {0x78, 0x77, 0x88, 0xC1}, key_b);
+    const auto write = [&](int block, const ClassicBlock& data) {
+        return pn532_14443_block_write(device_, block, data.data(), data.size()) == 0;
+    };
+    const auto install = [&](int block, const ClassicBlock& data, int trailer_block,
+                             const ClassicBlock& trailer, bool& attempted) {
+        if (!AuthenticateClassic(device_, target, block, kClassicFactoryKey)) {
+            return false;
+        }
+        attempted = true;
+        return write(block, data) && write(trailer_block, trailer) &&
+               AuthenticateClassic(device_, target, block, key_b, PN532_MIFARE_CMD_AUTH_B);
+    };
+    bool ndef_attempted = false;
+    bool mad_attempted = false;
+    HiYaKaNdefDetails readback{};
+    if (install(kNdefBlock, ndef, kNdefTrailerBlock, ndef_trailer, ndef_attempted) &&
+        install(kMadBlock, directory, kMadTrailerBlock, mad_trailer, mad_attempted) &&
+        AuthenticateClassic(device_, target, kMadBlock, kPublicMadKey) &&
+        ReadClassicNdef(device_, target, &readback) == HiYaKaNdefStatus::kOk &&
+        readback.record_count == 1 && readback.content == text) {
+        return HiYaKaNdefStatus::kOk;
+    }
+
+    const auto restore = [&](int sector, int block, int trailer_block) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (IsFactoryClassicSector(device_, target, sector)) {
+                return true;
+            }
+            if ((AuthenticateClassic(device_, target, block, key_b, PN532_MIFARE_CMD_AUTH_B) ||
+                 AuthenticateClassic(device_, target, block, kClassicFactoryKey)) &&
+                write(block, ClassicBlock{})) {
+                write(trailer_block, kClassicFactoryTrailer);
+            }
+        }
+        return IsFactoryClassicSector(device_, target, sector);
+    };
+    const bool mad_restored = !mad_attempted || restore(0, kMadBlock, kMadTrailerBlock);
+    // Keep the public NDEF sector in place if its directory could still reference it.
+    const bool ndef_restored = !ndef_attempted ||
+                               (mad_restored && restore(1, kNdefBlock, kNdefTrailerBlock));
+    return mad_restored && ndef_restored ? HiYaKaNdefStatus::kIoError
+                                         : HiYaKaNdefStatus::kInitializationIncomplete;
 }
 
 HiYaKaNfcEmulationResult HiYaKaPn532::EmulateNdefText(std::string_view text,

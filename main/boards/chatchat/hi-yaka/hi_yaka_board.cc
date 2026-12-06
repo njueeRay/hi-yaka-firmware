@@ -432,7 +432,7 @@ private:
 }  // namespace
 
 class HiYaKaBoard : public WifiBoard {
-    enum class NfcMode : uint8_t { Scan, Read, Write, Emulate };
+    enum class NfcMode : uint8_t { Scan, Read, Write, Emulate, Initialize };
     enum class NfcWritePhase : uint8_t { Waiting, Cancelled, Writing };
     static constexpr char kNfcSample[] = "HiYaKa";
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
@@ -457,6 +457,7 @@ class HiYaKaBoard : public WifiBoard {
     std::string launcher_nfc_heading_;
     std::size_t launcher_nfc_page_ = 0;
     bool launcher_nfc_confirming_ = false;
+    std::optional<HiYaKaNfcTag> launcher_nfc_factory_tag_;
     std::vector<std::string> launcher_nfc_pages_;
     bool launcher_recording_ = false;
     const char* launcher_record_error_ = nullptr;
@@ -663,6 +664,7 @@ class HiYaKaBoard : public WifiBoard {
         }
         if (page == LauncherPage::Nfc) {
             launcher_nfc_confirming_ = false;
+            launcher_nfc_factory_tag_.reset();
             launcher_nfc_heading_.clear();
             launcher_nfc_pages_.clear();
             launcher_nfc_page_ = 0;
@@ -708,8 +710,11 @@ class HiYaKaBoard : public WifiBoard {
     void ShowLauncherNfc() {
         if (nfc_scan_running_ && nfc_scan_cancelled_) {
             launcher_.ShowDetail("正在结束 NFC 操作", "释放后可重新读卡", "B 返回");
+        } else if (launcher_nfc_factory_tag_) {
+            launcher_.ShowDetail("初始化并写入", "出厂空白 Classic\n写入 HiYaKa", "A 确认    B 取消", -1,
+                                 true);
         } else if (launcher_nfc_confirming_) {
-            launcher_.ShowDetail("写入 HiYaKa", "只写可写的空白 NDEF 标签", "A 确认    B 取消");
+            launcher_.ShowDetail("写入 HiYaKa", "请使用可写的空白标签", "A 确认    B 取消");
         } else if (launcher_detail_ < 0) {
             launcher_.ShowList({"读取标签", "写入标签", "模拟标签"}, launcher_selection_,
                                "上下选模式    A 开始    B 返回");
@@ -734,10 +739,12 @@ class HiYaKaBoard : public WifiBoard {
 
     void StartLauncherNfc() {
         constexpr NfcMode modes[] = {NfcMode::Read, NfcMode::Write, NfcMode::Emulate};
+        const auto factory_tag = std::exchange(launcher_nfc_factory_tag_, std::nullopt);
+        const auto mode = factory_tag ? NfcMode::Initialize : modes[launcher_selection_];
         launcher_detail_ = launcher_selection_;
         launcher_nfc_confirming_ = false;
         SetLauncherNfcResult("");
-        if (!BeginNfcScan(modes[launcher_selection_]))
+        if (!BeginNfcScan(mode, factory_tag))
             SetLauncherNfcResult(nfc_scan_running_ ? "NFC 正在使用" : "NFC 暂不可用");
     }
 
@@ -1218,6 +1225,8 @@ class HiYaKaBoard : public WifiBoard {
                     return;
                 launcher_detail_ = -1;
                 launcher_nfc_confirming_ = false;
+                launcher_nfc_factory_tag_.reset();
+                SetLauncherNfcResult("");
                 return;
             }
             if (page == Page::Recorder) {
@@ -1307,7 +1316,7 @@ class HiYaKaBoard : public WifiBoard {
         } else if (page == Page::Nfc) {
             if (nfc_scan_running_ || launcher_nfc_pages_.size() > 1)
                 return;
-            if (launcher_selection_ == 1 && !launcher_nfc_confirming_)
+            if (launcher_selection_ == 1 && !launcher_nfc_confirming_ && !launcher_nfc_factory_tag_)
                 launcher_nfc_confirming_ = true;
             else
                 StartLauncherNfc();
@@ -1354,6 +1363,7 @@ private:
     std::atomic<bool> nfc_scan_cancelled_{false};
     std::atomic<NfcWritePhase> nfc_write_phase_{NfcWritePhase::Waiting};
     NfcMode nfc_mode_ = NfcMode::Scan;
+    std::optional<HiYaKaNfcTag> nfc_initialize_expected_;
     std::atomic<bool> imu_monitoring_{false};
     std::atomic<bool> imu_task_running_{false};
 #if CONFIG_HI_YAKA_BRINGUP_DIAGNOSTICS
@@ -3043,24 +3053,27 @@ public:
 
 #if CONFIG_HI_YAKA_ENABLE_AUXILIARY_SENSORS
     static std::pair<std::string, std::string> NfcTagResult(HiYaKaPn532& device,
-                                                            const HiYaKaNfcTag& tag, NfcMode mode) {
+                                                            const HiYaKaNfcTag& tag, NfcMode mode,
+                                                            std::optional<HiYaKaNfcTag>* factory_tag) {
         HiYaKaNdefDetails details{};
-        const auto status = mode == NfcMode::Write ? device.WriteNdefText(tag, kNfcSample)
-                                                   : device.ReadNdef(tag, &details);
+        const bool writing = mode != NfcMode::Read;
+        const auto status = mode == NfcMode::Initialize ? device.InitializeClassicNdefText(tag, kNfcSample)
+                            : writing                 ? device.WriteNdefText(tag, kNfcSample)
+                                                      : device.ReadNdef(tag, &details);
         const auto type =
             details.card_type.empty() ? HiYaKaPn532::DescribeTag(tag) : details.card_type;
         char fields[44];
         std::snprintf(fields, sizeof(fields), "ATQA %04X  SAK %02X  UID %u B", tag.atqa, tag.sak,
                       tag.uid_length);
         ESP_LOGI(TAG, "NFC NDEF %s: type=%s status=%u records=%u",
-                 mode == NfcMode::Write ? "write" : "read", type.c_str(),
+                 mode == NfcMode::Initialize ? "initialize" : (writing ? "write" : "read"), type.c_str(),
                  static_cast<unsigned>(status), details.record_count);
         const auto identify = [&type, &fields](std::string reason) {
             return std::pair{type, std::move(reason) + "\n" + fields};
         };
         switch (status) {
             case HiYaKaNdefStatus::kOk:
-                if (mode == NfcMode::Write)
+                if (writing)
                     return {type, std::string("写入并读回成功\n") + kNfcSample};
                 if (details.content_type.empty())
                     return {type, details.content};
@@ -3071,24 +3084,30 @@ public:
             case HiYaKaNdefStatus::kEmpty:
                 return identify("标签没有 NDEF 内容");
             case HiYaKaNdefStatus::kUnformatted:
+                if (mode == NfcMode::Write && device.IsFactoryBlankClassic(tag)) {
+                    *factory_tag = tag;
+                    ESP_LOGI(TAG, "NFC Classic factory blank confirmed; waiting for confirmation");
+                }
                 return identify("未格式化为公开 NDEF");
             case HiYaKaNdefStatus::kUnsupported:
-                return identify(mode == NfcMode::Write ? "此类标签暂不支持写入"
-                                                       : "此类标签暂不支持读取内容");
+                return identify(writing ? "此类标签暂不支持写入" : "此类标签暂不支持读取内容");
             case HiYaKaNdefStatus::kReadOnly:
                 return identify("标签只读或写入受保护");
             case HiYaKaNdefStatus::kOccupied:
-                return identify("标签已有内容，未写入");
+                return identify(mode == NfcMode::Initialize ? "未确认空白，未写入" : "标签已有内容，未写入");
             case HiYaKaNdefStatus::kTooLarge:
                 return identify("内容超出容量");
             case HiYaKaNdefStatus::kIoError:
-                return identify(mode == NfcMode::Write ? "写入或读回失败" : "读取失败");
+                return identify(writing ? "写入或读回失败" : "读取失败");
+            case HiYaKaNdefStatus::kInitializationIncomplete:
+                return {type, "写入中断\n标签可能部分初始化"};
         }
         return {"NFC 操作失败", ""};
     }
 #endif
 
-    bool BeginNfcScan(NfcMode mode = NfcMode::Scan) {
+    bool BeginNfcScan(NfcMode mode = NfcMode::Scan,
+                      std::optional<HiYaKaNfcTag> initialize_expected = {}) {
 #if CONFIG_HI_YAKA_ENABLE_AUXILIARY_SENSORS
         if (pn532_ == nullptr || !pn532_->ready()) {
             return false;
@@ -3100,12 +3119,15 @@ public:
         nfc_scan_cancelled_.store(false);
         nfc_write_phase_.store(NfcWritePhase::Waiting);
         nfc_mode_ = mode;
+        nfc_initialize_expected_ = std::move(initialize_expected);
         const BaseType_t created = xTaskCreate(
             [](void* context) {
                 auto* self = static_cast<HiYaKaBoard*>(context);
                 const auto operation = self->nfc_mode_;
+                const auto initialize_expected = self->nfc_initialize_expected_;
                 auto& device = *self->pn532_;
                 std::pair<std::string, std::string> display;
+                std::optional<HiYaKaNfcTag> factory_tag;
                 bool found = false;
                 HiYaKaNfcTag tag{};
                 HiYaKaNfcPollResult result = HiYaKaNfcPollResult::kNoTarget;
@@ -3141,14 +3163,25 @@ public:
                     }
                     vTaskDelay(pdMS_TO_TICKS(50));
                 }
-                if (operation == NfcMode::Read || operation == NfcMode::Write) {
+                if (operation == NfcMode::Read || operation == NfcMode::Write ||
+                    operation == NfcMode::Initialize) {
                     auto expected = NfcWritePhase::Waiting;
+                    const bool same_tag =
+                        operation != NfcMode::Initialize ||
+                        (initialize_expected && tag.target_count == 1 &&
+                         tag.uid_length == initialize_expected->uid_length &&
+                         tag.uid == initialize_expected->uid && tag.sak == initialize_expected->sak &&
+                         tag.atqa == initialize_expected->atqa);
                     const bool begin_io = found && !self->nfc_scan_cancelled_.load() &&
-                                          (operation != NfcMode::Write ||
+                                          same_tag && (operation == NfcMode::Read ||
                                            self->nfc_write_phase_.compare_exchange_strong(
                                                expected, NfcWritePhase::Writing));
                     if (begin_io)
-                        display = NfcTagResult(device, tag, operation);
+                        display = NfcTagResult(device, tag, operation, &factory_tag);
+                    else if (found && !same_tag) {
+                        ESP_LOGI(TAG, "NFC initialization skipped: selected tag changed");
+                        display.first = "标签已变化，未写入";
+                    }
                     else
                         display.first =
                             result == HiYaKaNfcPollResult::kNoTarget ? "未检测到标签" : "寻卡失败";
@@ -3173,14 +3206,16 @@ public:
                              NfcPollResultName(result), cancelled);
                 }
                 Application::GetInstance().Schedule(
-                    [self, operation, found, display = std::move(display)]() mutable {
+                    [self, operation, found, display = std::move(display), factory_tag]() mutable {
                         const bool cancelled = self->nfc_scan_cancelled_.load();
                         self->nfc_scan_running_.store(false);
                         if (cancelled)
                             return;
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_LAUNCHER
-                        if (operation != NfcMode::Scan)
+                        if (operation != NfcMode::Scan) {
+                            self->launcher_nfc_factory_tag_ = factory_tag;
                             self->SetLauncherNfcResult(std::move(display.first), display.second);
+                        }
 #endif
                         if (operation == NfcMode::Scan)
                             hi_yaka::RuntimeAdapter::Get().OnNfcScanCompleted(found);
@@ -3199,7 +3234,7 @@ public:
     }
 
     bool CancelNfcScan() {
-        if (nfc_scan_running_ && nfc_mode_ == NfcMode::Write) {
+        if (nfc_scan_running_ && (nfc_mode_ == NfcMode::Write || nfc_mode_ == NfcMode::Initialize)) {
             auto expected = NfcWritePhase::Waiting;
             if (!nfc_write_phase_.compare_exchange_strong(expected, NfcWritePhase::Cancelled) &&
                 expected == NfcWritePhase::Writing)
