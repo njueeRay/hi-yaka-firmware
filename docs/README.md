@@ -26,6 +26,7 @@
 | 治理 | [固件 PRD](governance/FIRMWARE_PRD.md) | 固件需求、里程碑与验收真值 |
 | 治理 | [开发协作与文档规范](governance/DEVELOPMENT_COLLABORATION_AND_DOCUMENTATION_STANDARD.md) | 双仓库、上游同步、PR、周日志、双端同步与发布规则 |
 | 治理 | [证据政策](governance/EVIDENCE_POLICY.md) | 证据等级和发布结论规则 |
+| 治理 | [固件发版规范](governance/FIRMWARE_RELEASE_POLICY.md) | 版本身份、构建与实板门禁、GitHub 发行和回退 |
 | 治理 | [飞书同步登记](governance/FEISHU_SYNC_REGISTRY.md) | 本地与飞书映射 |
 | 架构 | [固件总体架构](yaka/firmware-architecture.md) | 代码现状、目标分层、任务/数据流、小智复用边界和文件落点 |
 | 架构 | [四页固件架构图](yaka/diagrams/yaka-firmware-architecture.drawio) | 总体分层、任务并发、关键数据流、构建/上游/CI/文档治理；附 PNG 与 PDF 导出 |

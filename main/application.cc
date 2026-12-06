@@ -101,6 +101,14 @@ void Application::Initialize() {
     callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    callbacks.on_voice_playback_started = [this]() {
+        xEventGroupSetBits(event_group_, MAIN_EVENT_VOICE_PLAYBACK_START);
+    };
+    callbacks.on_playback_speech_detected = [this]() {
+        xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_SPEECH);
+    };
+#endif
     callbacks.on_vad_change = [this](bool speaking) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
@@ -126,6 +134,11 @@ void Application::Initialize() {
 #endif
     });
 
+#if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
+    // Install the bundled font before board UI labels capture its pointer.
+    voice_assets_ready_ = Assets::GetInstance().Apply(false);
+    ESP_LOGI(TAG, "BRINGUP voice assets applied=%d", voice_assets_ready_);
+#endif
     board.OnApplicationReady();
 
     // Start the clock timer to update the status bar
@@ -217,7 +230,8 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_PLAYBACK_SPEECH |
+        MAIN_EVENT_VOICE_PLAYBACK_START;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -286,6 +300,16 @@ void Application::Run() {
             }
         }
 
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+        if ((bits & MAIN_EVENT_VOICE_PLAYBACK_START) && GetDeviceState() == kDeviceStateSpeaking) {
+            // Allocate the optional detector after the voice decoder has produced PCM.
+            const bool armed = audio_service_.EnablePlaybackSpeechDetection(true);
+            ESP_LOGI(TAG, "Voice interrupt: filtered speech %s", armed ? "armed" : "unavailable");
+        }
+        if (bits & MAIN_EVENT_PLAYBACK_SPEECH) {
+            HandlePlaybackSpeechEvent();
+        }
+#endif
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
             HandleWakeWordDetectedEvent();
         }
@@ -408,9 +432,7 @@ void Application::ActivationTask() {
     ota_ = std::make_unique<Ota>();
 
 #if CONFIG_HI_YAKA_FIRST_ARTICLE_VOICE_PROBE
-    const bool assets_ready = Assets::GetInstance().Apply(false);
-    ESP_LOGI(TAG, "BRINGUP voice assets applied=%d", assets_ready);
-    if (assets_ready) {
+    if (voice_assets_ready_) {
         audio_service_.EnableWakeWordDetection(true);
         ESP_LOGI(TAG, "BRINGUP local voice recognition running=%d",
                  audio_service_.IsWakeWordRunning());
@@ -612,7 +634,7 @@ void Application::InitializeProtocol() {
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            audio_service_.PushPacketToDecodeQueue(std::move(packet), false, true);
         }
     });
 
@@ -856,14 +878,20 @@ void Application::CloseLauncherVoiceSession() {
     if (!voice_activation_complete_) {
         return;
     }
-    if (GetDeviceState() == kDeviceStateSpeaking)
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateSpeaking) {
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+        audio_service_.AllowIncomingVoice(false);
+#endif
         AbortSpeaking(kAbortReasonNone);
+    }
+    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+        state == kDeviceStateSpeaking)
+        SetDeviceState(kDeviceStateIdle);
+    if (state == kDeviceStateSpeaking)
+        audio_service_.ResetDecoder();
     if (protocol_ && protocol_->IsAudioChannelOpened())
         protocol_->CloseAudioChannel();
-    if (GetDeviceState() == kDeviceStateConnecting || GetDeviceState() == kDeviceStateListening ||
-        GetDeviceState() == kDeviceStateSpeaking) {
-        SetDeviceState(kDeviceStateIdle);
-    }
 }
 #endif
 
@@ -1031,6 +1059,25 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 }
 
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+void Application::HandlePlaybackSpeechEvent() {
+    if (GetDeviceState() != kDeviceStateSpeaking || !protocol_ ||
+        !protocol_->IsAudioChannelOpened()) {
+        return;
+    }
+
+    audio_service_.AllowIncomingVoice(false);
+    audio_service_.ResetDecoder();
+    AbortSpeaking(kAbortReasonNone);
+    while (audio_service_.PopPacketFromSendQueue()) {
+    }
+    resume_interrupted_speech_ = true;
+    play_popup_on_listening_ = false;
+    SetListeningMode(GetDefaultListeningMode());
+    ESP_LOGI(TAG, "Voice interrupt: filtered speech stopped playback");
+}
+#endif
+
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Must run in the main task with the device in idle state
     audio_service_.EncodeWakeWord();
@@ -1098,6 +1145,15 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    if (new_state != kDeviceStateSpeaking) {
+        audio_service_.AllowIncomingVoice(false);
+        if (new_state != kDeviceStateListening || !resume_interrupted_speech_) {
+            resume_interrupted_speech_ = false;
+            audio_service_.EnablePlaybackSpeechDetection(false);
+        }
+    }
+#endif
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1148,10 +1204,15 @@ void Application::HandleStateChangedEvent() {
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
             audio_service_.ResetDecoder();
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+            if (listening_mode_ != kListeningModeRealtime) {
+                audio_service_.MonitorNextVoicePlayback();
+            }
+            audio_service_.AllowIncomingVoice(true);
+#endif
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
@@ -1177,7 +1238,15 @@ void Application::StartListeningAudio() {
 
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
+#if CONFIG_HI_YAKA_SPEECH_INTERRUPT
+    audio_service_.EnableWakeWordDetection(false);
+    audio_service_.ReleaseWakeWordResources();
+    const bool resume_interrupted_speech = resume_interrupted_speech_;
+    resume_interrupted_speech_ = false;
+    audio_service_.EnableVoiceProcessing(true, resume_interrupted_speech);
+#else
     audio_service_.EnableVoiceProcessing(true);
+#endif
 
     ConfigureWakeWordForListening();
 
